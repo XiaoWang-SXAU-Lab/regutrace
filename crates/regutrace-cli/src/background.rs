@@ -556,6 +556,10 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
     let policy_rows_path = PathBuf::from(get("--policy-rows")?);
     let policy_config_path = PathBuf::from(get("--policy-config")?);
     let policy_version = get("--policy-version").unwrap_or("phase5-v1");
+    let min_sites = parse_usize_option(opts, "--min-sites", 1)?;
+    if !(1..=10).contains(&min_sites) {
+        bail!("--min-sites must be in [1, 10]");
+    }
     let motif_metadata = opts.get("--motif-metadata").map(PathBuf::from);
 
     // The scan envelope is part of the schema-v3 contract: a shared database
@@ -685,7 +689,12 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
     conn.execute("CREATE INDEX IF NOT EXISTS promoter_gene ON promoter(gene_id)", [])?;
     let registry_count = registry(&conn, &motifs, motif_metadata.as_deref())?;
     let scan_config_count = scan_config(&conn, &scan_manifest)?;
-    let motif_target_count = aggregate_motif_target(&conn, &sites, site_count_mode)?;
+    aggregate_motif_target(&conn, &sites, site_count_mode)?;
+    // Filter the normalized layer as well as pairs: downstream all/best/reps
+    // queries reconstruct associations from motif_target and must not revive
+    // targets excluded from this exported background.
+    conn.execute("DELETE FROM motif_target WHERE n_sites < ?", [min_sites as i64])?;
+    let motif_target_count: i64 = conn.query_row("SELECT COUNT(*) FROM motif_target", [], |r| r.get(0))?;
 
     conn.execute(
         "INSERT INTO pairs
@@ -768,6 +777,13 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
     // Optional key: pre-2026-11 artifacts have no `site_count_mode` and must keep validating, so
     // this is recorded for new builds without entering the required-key contract.
     meta.push(("site_count_mode", serde_json::json!(site_count_mode.as_str())));
+    meta.push(("target_admission", serde_json::json!({
+        "min_sites_per_motif": min_sites,
+        "site_count_mode": site_count_mode.as_str(),
+        "scope": if min_sites > 1 { "filtered" } else { "all" },
+        "applies_to": ["motif_target", "pairs", "tf_catalogue.target_count"],
+        "experimental_validation": false
+    })));
     for (key, value) in meta {
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES (?,?)",

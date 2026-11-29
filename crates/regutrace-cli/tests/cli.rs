@@ -1094,7 +1094,7 @@ reps\tphase5-v1\t{}\ttf_map.tsv\tabc\ttf_map.tsv\tabc\t1\n",
     );
     let out = dir.join("background.db");
 
-    let build = |policy_rows: &PathBuf, out: &PathBuf| {
+    let build_with_min = |policy_rows: &PathBuf, out: &PathBuf, min_sites: &str| {
         Command::new(env!("CARGO_BIN_EXE_regutrace"))
             .args([
                 "background",
@@ -1112,12 +1112,14 @@ reps\tphase5-v1\t{}\ttf_map.tsv\tabc\ttf_map.tsv\tabc\t1\n",
                 "--promoter-downstream", "0",
                 "--pvalue", "1e-4",
                 "--mapping-mode", "exploratory",
+                "--min-sites", min_sites,
                 "--out", out.to_str().unwrap(),
             ])
             .output()
             .unwrap()
     };
 
+    let build = |rows: &PathBuf, output: &PathBuf| build_with_min(rows, output, "1");
     let output = build(&policy_rows, &out);
     assert!(
         output.status.success(),
@@ -1176,6 +1178,37 @@ reps\tphase5-v1\t{}\ttf_map.tsv\tabc\ttf_map.tsv\tabc\t1\n",
         String::from_utf8_lossy(&ok_check.stderr)
     );
     assert!(String::from_utf8_lossy(&ok_check.stdout).contains("schema-v3"));
+    // Two sites must belong to the same motif, not two different motifs.
+    std::fs::write(&sites, "motif_ids\tgene_id\tp_value\tscore\nMA0001.1\tG1\t1e-5\t8\nMA0001.1\tG1\t2e-5\t7\nMA0001.1\tG2\t1e-5\t8\nMA0002.1\tG2\t2e-5\t7\n").unwrap();
+    let filtered = dir.join("filtered.db");
+    let filtered_build = build_with_min(&policy_rows, &filtered, "2");
+    assert!(filtered_build.status.success(), "{}", String::from_utf8_lossy(&filtered_build.stderr));
+    let filtered_conn = Connection::open(&filtered).unwrap();
+    let targets: Vec<String> = filtered_conn.prepare("SELECT target_id FROM pairs").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(targets, vec!["G1"]);
+    assert_eq!(filtered_conn.query_row("SELECT COUNT(*) FROM motif_target WHERE target_id='G2'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(filtered_conn.query_row("SELECT target_count FROM tf_catalogue WHERE tf_id='TF1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let admission: String = filtered_conn.query_row("SELECT value FROM meta WHERE key='target_admission'", [], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&admission).unwrap()["min_sites_per_motif"], 2);
+    drop(filtered_conn);
+    let checked = Command::new(env!("CARGO_BIN_EXE_regutrace")).args(["validate-db", "--db", filtered.to_str().unwrap()]).output().unwrap();
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+    // Exercise the exact CLI query used by rsWGCNA after DB import.
+    let module_targets = write("filtered-module.txt", "G1\nG2\n");
+    let upstream = dir.join("filtered-upstream.tsv");
+    let prior_query = Command::new(env!("CARGO_BIN_EXE_regutrace"))
+        .args(["prior", "--db", filtered.to_str().unwrap(), "--targets", module_targets.to_str().unwrap(), "--out", upstream.to_str().unwrap()])
+        .output().unwrap();
+    assert!(prior_query.status.success(), "{}", String::from_utf8_lossy(&prior_query.stderr));
+    let mut reader = csv::ReaderBuilder::new().delimiter(b'\t').from_path(&upstream).unwrap();
+    let headers = reader.headers().unwrap().clone();
+    let target_column = headers.iter().position(|x| x == "module_targets").unwrap();
+    let records: Vec<_> = reader.records().map(Result::unwrap).collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(&records[0][target_column], "1", "rsWGCNA must not recover filtered G2");
+
+
 
     // Removing a mapped motif must be reported as a dangling policy reference,
     // not silently accepted.
@@ -1254,4 +1287,59 @@ reps\tphase5-v1\t{}\ttf_map.tsv\tabc\ttf_map.tsv\tabc\t1\n",
         "failed background build left temp files behind: {leftovers:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn module_prior_uses_network_universe_and_corrects_broad_tf_bias() {
+    use rusqlite::{params, Connection};
+    let dir = std::env::temp_dir().join(format!("regutrace_module_prior_{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("input.db");
+    let _ = std::fs::remove_file(&db);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE pairs(tf_id TEXT,tf_symbol TEXT,target_id TEXT,n_sites INTEGER,best_p REAL,evidence_levels TEXT);
+      CREATE TABLE promoter(gene_id TEXT PRIMARY KEY);
+      CREATE TABLE tf_motif_selected(tf_id TEXT,motif_id TEXT);
+      CREATE TABLE tf_motif(tf_id TEXT,motif_id TEXT,mapping_status TEXT);
+      CREATE TABLE motif_registry(motif_id TEXT,pwm_hash TEXT);
+      CREATE TABLE meta(key TEXT,value TEXT);
+      INSERT INTO meta VALUES ('site_count_mode','independent');
+      INSERT INTO motif_registry VALUES ('M1','shared'),('M2','broad'),('M3','zero');
+      INSERT INTO tf_motif_selected VALUES ('specific','M1'),('shared','M1'),('broad','M2'),('zero','M3');
+      INSERT INTO tf_motif VALUES ('specific','M1','strict_rbh'),('shared','M1','dbd_exploratory'),('broad','M2','dbd_exploratory'),('zero','M3','strict_rbh');").unwrap();
+    for i in 1..=20 {
+        let id = format!("G{i}");
+        conn.execute("INSERT INTO promoter VALUES (?)",[&id]).unwrap();
+        conn.execute("INSERT INTO pairs VALUES ('broad','broad',?,2,1e-9,'D')",[&id]).unwrap();
+        if i <= 3 { for tf in ["specific","shared"] { conn.execute("INSERT INTO pairs VALUES (?,?,?,2,1e-5,'D')",params![tf,tf,id]).unwrap(); } }
+    }
+    conn.execute("INSERT INTO pairs VALUES ('zero','zero','G20',2,1e-9,'D')",[]).unwrap();
+    drop(conn);
+    let targets=dir.join("targets.txt"); let universe=dir.join("universe.txt"); let out=dir.join("out.json");
+    std::fs::write(&targets,"G1\nG2\nG3\nUNSCANNED\n").unwrap();
+    std::fs::write(&universe,(1..=20).map(|i| format!("G{i}\n")).collect::<String>()+"UNSCANNED\n").unwrap();
+    let run = || Command::new(env!("CARGO_BIN_EXE_regutrace")).args(["module-prior","--db",db.to_str().unwrap(),"--targets",targets.to_str().unwrap(),"--universe",universe.to_str().unwrap(),"--out",out.to_str().unwrap()]).output().unwrap();
+    let result=run(); assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    let result:serde_json::Value=serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(result["universe_size"],20); assert_eq!(result["gene_count"],3);
+    assert_eq!(result["requested_gene_count"],4); assert_eq!(result["tested_tfs"],4); // zero overlap included in BH
+    let rows=result["rows"].as_array().unwrap(); assert_eq!(rows.len(),3);
+    let specific=rows.iter().find(|r| r["tf_id"]=="specific").unwrap();
+    let broad=rows.iter().find(|r| r["tf_id"]=="broad").unwrap();
+    assert!((specific["enrichment_p"].as_f64().unwrap()-1.0/1140.0).abs()<1e-10);
+    assert!((specific["fdr"].as_f64().unwrap()-2.0/1140.0).abs()<1e-10);
+    assert_eq!(specific["module_targets"],broad["module_targets"]);
+    assert_eq!(broad["fold_enrichment"],1.0); assert_eq!(broad["fdr"],1.0);
+    assert_eq!(rows.last().unwrap()["tf_id"],"broad");
+    assert_eq!(specific["shared_group_tfs"],2);
+    assert_eq!(specific["mapping_statuses"][0],"strict_rbh");
+    // Old priors must not claim enrichment without a known scanned universe.
+    Connection::open(&db).unwrap().execute("DROP TABLE promoter",[]).unwrap();
+    let result=run(); assert!(result.status.success());
+    let legacy:serde_json::Value=serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(legacy["enrichment_available"],false); assert!(legacy["rows"][0]["fdr"].is_null());
+    std::fs::write(&targets,"ALIEN\n").unwrap();
+    assert!(!run().status.success(),"module outside network accepted");
+    let _=std::fs::remove_dir_all(&dir);
 }

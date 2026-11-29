@@ -26,6 +26,7 @@ use rusqlite::{params_from_iter, params, Connection, OpenFlags};
 use serde_json::Value as JsonValue;
 
 mod background;
+mod module_prior;
 mod enrich;
 mod motif_transfer;
 mod pipeline;
@@ -3392,6 +3393,7 @@ fn main() {
         Some("stats") => cmd_stats(&args[1..]),
         Some("convert") => cmd_convert(&args[1..]),
         Some("prior") => cmd_prior(&args[1..]),
+        Some("module-prior") => module_prior::run(&args[1..]),
         Some("enrich") => enrich::run(&args[1..]),
         Some("identify-plant-tfs") => plant_tfs::run(&args[1..]),
         Some("map-tf-motifs") => motif_transfer::run(&args[1..]),

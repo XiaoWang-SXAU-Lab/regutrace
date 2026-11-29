@@ -656,3 +656,11 @@ imported evidence can be filtered with
 Specify `--blastp` for a custom executable path. Reference sequences may
 include competitors without motifs. Complexes and independent per-domain alignment thresholds still
 require a separate transfer policy.
+
+### Filtered regulatory background exports
+
+`regutrace background --min-sites 2` removes motif-target associations supported by fewer than two sites of the same motif before building `pairs` and catalogue counts. Admission applies to the normalized layer used by all/best/reps queries. `meta.target_admission` records the threshold and counting mode. The CLI default remains `--min-sites 1`; dashboard background downloads default to 2 and use `--site-count independent`, matching the non-overlapping per-motif site filter in the target UI. Opposite strands at one position count once. This support gate is not biological validation. Full background exports retain independent counting at threshold 1. All remain level D computational candidates.
+
+### Module candidate TF analysis
+
+`regutrace module-prior --db background.db --targets module-genes.txt --universe network-genes.txt --out candidates.json` runs read-only candidate enrichment. The eligible universe is network genes intersected with the DB scanned promoters; unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. The result includes mapping statuses, exact selected-PWM signature groups, support provenance and raw coverage. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.

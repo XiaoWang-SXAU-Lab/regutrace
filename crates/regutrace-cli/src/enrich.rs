@@ -183,7 +183,7 @@ fn ln_gamma(x: f64) -> f64 {
 }
 
 /// P(X >= observed) for X ~ Hypergeometric(N, K, n).
-fn hypergeometric_sf(observed: u64, draws: u64, successes: u64, population: u64) -> f64 {
+pub(crate) fn hypergeometric_sf(observed: u64, draws: u64, successes: u64, population: u64) -> f64 {
     if observed == 0 {
         return 1.0;
     }
@@ -194,29 +194,22 @@ fn hypergeometric_sf(observed: u64, draws: u64, successes: u64, population: u64)
     }
     let start = observed.max(minimum);
     let log_denominator = log_choose(population, draws);
-    let mut probability = (log_choose(successes, start)
-        + log_choose(population - successes, draws - start)
-        - log_denominator)
-        .exp();
-    let mut total = probability;
+    let mut log_probability = log_choose(successes, start)
+        + log_choose(population - successes, draws - start) - log_denominator;
+    let mut log_total = log_probability;
     for x in start..maximum {
-        // P(x+1)/P(x). All factors are positive on the support.
         let numerator = (successes - x) as f64 * (draws - x) as f64;
-        let denominator =
-            (x + 1) as f64 * (population - successes - draws + x + 1) as f64;
-        if denominator <= 0.0 || !numerator.is_finite() {
-            break;
-        }
-        probability *= numerator / denominator;
-        total += probability;
-        if probability == 0.0 {
-            break;
-        }
+        let denominator = (x + 1) as f64 * ((population - successes) - (draws - x) + 1) as f64;
+        log_probability += (numerator / denominator).ln();
+        // Log-sum-exp prevents an underflowed first term from turning a
+        // depleted (p near 1) TF into an apparently significant hit.
+        let high = log_total.max(log_probability);
+        log_total = high + ((log_total - high).exp() + (log_probability - high).exp()).ln();
     }
-    total.clamp(0.0, 1.0)
+    log_total.exp().clamp(0.0, 1.0)
 }
 
-fn bh_qvalues(pvalues: &[f64]) -> Vec<f64> {
+pub(crate) fn bh_qvalues(pvalues: &[f64]) -> Vec<f64> {
     let m = pvalues.len();
     if m == 0 {
         return Vec::new();
@@ -456,6 +449,8 @@ mod tests {
 
     #[test]
     fn hypergeometric_matches_known_values() {
+        assert!(hypergeometric_sf(1, 5000, 10000, 20000) > 0.99999);
+        assert!((hypergeometric_sf(4,5,8,10) - 196.0/252.0).abs() < 1e-10);
         // N=10, K=4, n=3: P(X>=2) = (C(4,2)C(6,1)+C(4,3)C(6,0))/C(10,3)
         let expected = (6.0 * 6.0 + 4.0 * 1.0) / 120.0;
         assert!((hypergeometric_sf(2, 3, 4, 10) - expected).abs() < 1e-12);
