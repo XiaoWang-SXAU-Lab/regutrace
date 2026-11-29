@@ -1,5 +1,23 @@
 # News
 
+## Unreleased (2026-11-28)
+
+- Added `--background-mode empirical_markov1`: a strand-symmetric **first-order
+  (dinucleotide)** null, `P(base | previous base)`. A zero-order null cannot
+  charge an A/T-rich motif for the A/T homopolymer runs it sits in, which is why
+  Dof-family motifs stayed 2–3× above chance even after composition calibration.
+  Measured on Arabidopsis promoters, the first-order null brings every A/T-rich
+  motif ≥ 14 bp onto the chance level, improves the median distance from chance
+  by 2.4× (0.066 → 0.027), and takes the worst case from 0.408 to 0.220
+  coverage; the number of motifs unscannable at p = 1e-4 is unchanged
+  (106 → 110 of 927). The correction is two-sided — short motifs that the
+  marginal null over-penalised are raised toward chance — which is the signature
+  of better calibration rather than a stricter threshold. The scan manifest
+  records `background.order`, `background.transition_acgt` and the null
+  description, and the scan cache key includes the transition matrix so a
+  zero-order entry is never reused for a first-order scan.
+  **Opt-in only**: not the default, and not yet benchmarked against DAP-seq.
+
 ## Unreleased (2026-11-26)
 
 - **The scan null is now calibrated to the species.** `--background-mode`

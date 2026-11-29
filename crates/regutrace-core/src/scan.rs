@@ -26,33 +26,168 @@ struct PwmNull {
     rows: Vec<[i32; 4]>,
 }
 
+/// Dinucleotide null: the probability of a base depends on its predecessor, so
+/// an A/T-rich motif is charged for the A/T tracts it actually sits in. A
+/// zero-order null cannot represent that, which is why A/T-rich motifs stayed
+/// saturated after the composition-calibrated (zero-order) null shipped.
+#[derive(Clone, Debug)]
+struct Markov1Null {
+    /// Sorted (discretized score, upper-tail probability), same convention as
+    /// `PwmNull`. Aggregated over the last base of the window.
+    sorted: Vec<(i32, f64)>,
+    /// `rows[position][previous_base][base]`, quantized. The first position
+    /// already encodes the stationary prior, so no separate copy is kept.
+    rows: Vec<[[i32; 4]; 4]>,
+}
+
+impl Markov1Null {
+    fn pvalue(&self, observed: i32) -> f64 {
+        if self.sorted.is_empty() {
+            return 1.0;
+        }
+        let idx = self.sorted.partition_point(|(s, _)| *s < observed);
+        if idx >= self.sorted.len() {
+            return 0.0;
+        }
+        self.sorted[idx].1.clamp(0.0, 1.0)
+    }
+}
+
+fn build_markov1_null(
+    pwm: &Pwm,
+    stationary: &[f64; 4],
+    transition: &[[f64; 4]; 4],
+    scale: f64,
+) -> Markov1Null {
+    let len = pwm.matrix.len();
+    let mut rows: Vec<[[i32; 4]; 4]> = Vec::with_capacity(len);
+    for (j, col) in pwm.matrix.iter().enumerate() {
+        let mut table = [[0_i32; 4]; 4];
+        for a in 0..4 {
+            for b in 0..4 {
+                // Position 0 has no predecessor inside the window, so it is
+                // scored against the stationary base distribution; later
+                // positions use the conditional probability.
+                let denom = if j == 0 { stationary[b] } else { transition[a][b] };
+                let value = (col[b].max(1e-9) / denom.max(1e-9)).log2() * scale;
+                table[a][b] = value.round() as i32;
+            }
+        }
+        rows.push(table);
+    }
+
+    // Exact null by dynamic programming over (score, previous base). BTreeMap
+    // keeps the summation order deterministic, as in `build_null`.
+    let mut dist: BTreeMap<(i32, usize), f64> = BTreeMap::new();
+    for b in 0..4 {
+        if stationary[b] <= 0.0 {
+            continue;
+        }
+        *dist.entry((rows[0][0][b], b)).or_insert(0.0) += stationary[b];
+    }
+    for j in 1..len {
+        let mut next: BTreeMap<(i32, usize), f64> = BTreeMap::new();
+        for (&(s, a), &p) in &dist {
+            for b in 0..4 {
+                let w = transition[a][b];
+                if w <= 0.0 {
+                    continue;
+                }
+                *next.entry((s + rows[j][a][b], b)).or_insert(0.0) += p * w;
+            }
+        }
+        dist = next;
+    }
+    let mut agg: BTreeMap<i32, f64> = BTreeMap::new();
+    for (&(s, _b), &p) in &dist {
+        *agg.entry(s).or_insert(0.0) += p;
+    }
+    let mut sorted: Vec<(i32, f64)> = agg.into_iter().collect();
+    let mut tail = 0.0;
+    for i in (0..sorted.len()).rev() {
+        tail += sorted[i].1;
+        sorted[i].1 = tail;
+    }
+    Markov1Null { sorted, rows }
+}
+
+#[derive(Clone, Debug)]
+enum ScanKind {
+    ZeroOrder {
+        log_odds: Vec<[f64; 4]>,
+        null: PwmNull,
+    },
+    Markov1 {
+        /// `log_odds[position][previous_base][base]`, in bits.
+        log_odds: Vec<[[f64; 4]; 4]>,
+        null: Markov1Null,
+    },
+}
+
 /// A PWM bound to its log-odds table and null distribution. Constructing the
 /// scanner from one PWM guarantees the two tables cannot be mismatched.
 #[derive(Clone, Debug)]
 pub struct Scanner {
-    log_odds: Vec<[f64; 4]>,
-    null: PwmNull,
+    kind: ScanKind,
 }
 
 impl Scanner {
     pub fn new(pwm: &Pwm, background: &[f64; 4], scale: f64) -> Self {
         Self {
-            log_odds: pwm.log_odds(background),
-            null: build_null(pwm, background, scale),
+            kind: ScanKind::ZeroOrder {
+                log_odds: pwm.log_odds(background),
+                null: build_null(pwm, background, scale),
+            },
         }
     }
 
-    /// Smallest p-value this PWM can produce under the scanner's uniform
-    /// background discretization. A user threshold below this value cannot
-    /// yield hits for any promoter sequence.
+    /// Composition- and dinucleotide-calibrated scanner. `stationary` is the
+    /// base composition used for the first position; `transition[a][b]` is
+    /// `P(base = b | previous = a)`.
+    pub fn new_markov1(
+        pwm: &Pwm,
+        stationary: &[f64; 4],
+        transition: &[[f64; 4]; 4],
+        scale: f64,
+    ) -> Self {
+        let mut log_odds: Vec<[[f64; 4]; 4]> = Vec::with_capacity(pwm.matrix.len());
+        for (j, col) in pwm.matrix.iter().enumerate() {
+            let mut table = [[0.0_f64; 4]; 4];
+            for a in 0..4 {
+                for b in 0..4 {
+                    let denom = if j == 0 { stationary[b] } else { transition[a][b] };
+                    table[a][b] = (col[b].max(1e-9) / denom.max(1e-9)).log2();
+                }
+            }
+            log_odds.push(table);
+        }
+        Self {
+            kind: ScanKind::Markov1 {
+                log_odds,
+                null: build_markov1_null(pwm, stationary, transition, scale),
+            },
+        }
+    }
+
+    /// Smallest p-value this PWM can produce under the scanner's background
+    /// discretization. A user threshold below this value cannot yield hits for
+    /// any promoter sequence.
     pub fn min_pvalue(&self) -> f64 {
-        let best_score: i32 = self
-            .null
-            .rows
-            .iter()
-            .map(|row| row.iter().copied().max().unwrap_or(0))
-            .sum();
-        self.null.pvalue(best_score)
+        match &self.kind {
+            ScanKind::ZeroOrder { null, .. } => {
+                let best_score: i32 = null
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().copied().max().unwrap_or(0))
+                    .sum();
+                null.pvalue(best_score)
+            }
+            // Tails are accumulated in descending score order, so the last
+            // entry carries the smallest attainable p.
+            ScanKind::Markov1 { null, .. } => {
+                null.sorted.last().map(|(_, p)| p.clamp(0.0, 1.0)).unwrap_or(1.0)
+            }
+        }
     }
 
     pub fn scan(
@@ -62,15 +197,110 @@ impl Scanner {
         min_score: Option<f64>,
         both_strands: bool,
     ) -> Vec<RawHit> {
-        scan_promoter(
-            promoter,
-            &self.log_odds,
-            &self.null,
-            p_threshold,
-            min_score,
-            both_strands,
-        )
+        match &self.kind {
+            ScanKind::ZeroOrder { log_odds, null } => scan_promoter(
+                promoter,
+                log_odds,
+                null,
+                p_threshold,
+                min_score,
+                both_strands,
+            ),
+            ScanKind::Markov1 { log_odds, null } => scan_promoter_markov1(
+                promoter,
+                log_odds,
+                null,
+                p_threshold,
+                min_score,
+                both_strands,
+            ),
+        }
     }
+}
+
+fn scan_one_strand_markov1(
+    seq: &[u8],
+    log_odds: &[[[f64; 4]; 4]],
+    null: &Markov1Null,
+    p_threshold: f64,
+    min_score: Option<f64>,
+    strand: char,
+) -> Vec<RawHit> {
+    let l = log_odds.len();
+    if seq.len() < l {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for offset in 0..=seq.len() - l {
+        let mut score = 0.0;
+        let mut qscore = 0_i32;
+        let mut valid = true;
+        let mut prev: Option<usize> = None;
+        for (k, table) in log_odds.iter().enumerate() {
+            let Some(b) = base_index(seq[offset + k]) else {
+                valid = false;
+                break;
+            };
+            let a = prev.unwrap_or(0);
+            score += table[a][b];
+            qscore += null.rows[k][a][b];
+            prev = Some(b);
+        }
+        if !valid {
+            continue;
+        }
+        if min_score.is_some_and(|m| score < m) {
+            continue;
+        }
+        let p = null.pvalue(qscore);
+        if p <= p_threshold {
+            out.push(RawHit {
+                start: offset as u64 + 1,
+                end: (offset + l) as u64,
+                strand,
+                score,
+                p_value: p,
+            });
+        }
+    }
+    out
+}
+
+fn scan_promoter_markov1(
+    promoter: &[u8],
+    log_odds: &[[[f64; 4]; 4]],
+    null: &Markov1Null,
+    p_threshold: f64,
+    min_score: Option<f64>,
+    both_strands: bool,
+) -> Vec<RawHit> {
+    if log_odds.is_empty() || null.rows.len() != log_odds.len() {
+        return Vec::new();
+    }
+    let mut hits = scan_one_strand_markov1(promoter, log_odds, null, p_threshold, min_score, '+');
+    if both_strands {
+        let n = promoter.len();
+        let l = log_odds.len();
+        let rc = reverse_complement(promoter);
+        for hit in scan_one_strand_markov1(&rc, log_odds, null, p_threshold, min_score, '-') {
+            let rc_start0 = (hit.start - 1) as usize;
+            let start0 = n.saturating_sub(rc_start0 + l);
+            hits.push(RawHit {
+                start: start0 as u64 + 1,
+                end: (start0 + l) as u64,
+                strand: '-',
+                score: hit.score,
+                p_value: hit.p_value,
+            });
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then(a.end.cmp(&b.end))
+            .then(a.strand.cmp(&b.strand))
+    });
+    hits
 }
 
 fn base_index(b: u8) -> Option<usize> {
@@ -398,6 +628,184 @@ mod tests {
         // Forward promoter contains GCTT at 1-based 3..6 (0-based 2..5),
         // whose reverse complement is the motif AAGC.
         let hits = scan_promoter(b"TTGCTTTT", &log_odds, &null, 0.5, None, true);
+        let minus = hits.iter().find(|h| h.strand == '-').expect("minus hit");
+        assert_eq!(minus.start, 3);
+        assert_eq!(minus.end, 6);
+    }
+
+    fn independent_transition(bg: &[f64; 4]) -> [[f64; 4]; 4] {
+        // Every row equals the marginal: no dinucleotide dependence, so the
+        // Markov-1 model must coincide with the zero-order model exactly.
+        let mut t = [[0.0_f64; 4]; 4];
+        for row in t.iter_mut() {
+            *row = *bg;
+        }
+        t
+    }
+
+    #[test]
+    fn markov1_degenerates_to_zero_order_without_dependence() {
+        let bg = [0.31, 0.19, 0.19, 0.31];
+        let pwm = Pwm {
+            id: "M4".into(),
+            name: "degenerate".into(),
+            matrix: vec![
+                [0.6, 0.2, 0.1, 0.1],
+                [0.1, 0.1, 0.2, 0.6],
+                [0.3, 0.3, 0.2, 0.2],
+            ],
+        };
+        let zero = Scanner::new(&pwm, &bg, 10.0);
+        let m1 = Scanner::new_markov1(&pwm, &bg, &independent_transition(&bg), 10.0);
+        assert!((zero.min_pvalue() - m1.min_pvalue()).abs() < 1e-12);
+        let seq = b"ACGTTGCAACGTACGTT";
+        let a = zero.scan(seq, 0.05, None, true);
+        let b = m1.scan(seq, 0.05, None, true);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.start, y.start);
+            assert_eq!(x.strand, y.strand);
+            assert!((x.p_value - y.p_value).abs() < 1e-12);
+            assert!((x.score - y.score).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn markov1_null_matches_exact_enumeration() {
+        // Two positions: enumerate all 16 dinucleotides and compare the exact
+        // null tail with the dynamic-programming result.
+        let bg = [0.35, 0.15, 0.15, 0.35];
+        let mut t = [[0.0_f64; 4]; 4];
+        let rowsvals = [[0.55, 0.10, 0.05, 0.30], [0.05, 0.05, 0.10, 0.80],
+                        [0.40, 0.20, 0.20, 0.20], [0.10, 0.40, 0.40, 0.10]];
+        t.copy_from_slice(&rowsvals);
+        let pwm = Pwm {
+            id: "M5".into(),
+            name: "two".into(),
+            matrix: vec![[0.7, 0.1, 0.1, 0.1], [0.1, 0.1, 0.1, 0.7]],
+        };
+        let null = build_markov1_null(&pwm, &bg, &t, 10.0);
+        let log_odds = Scanner::new_markov1(&pwm, &bg, &t, 10.0);
+        // Recompute the distribution by brute force.
+        let mut brute: BTreeMap<i32, f64> = BTreeMap::new();
+        for x in 0..4 {
+            for y in 0..4 {
+                let s0 = (pwm.matrix[0][x].max(1e-9) / bg[x].max(1e-9)).log2() * 10.0;
+                let s1 = (pwm.matrix[1][y].max(1e-9) / t[x][y].max(1e-9)).log2() * 10.0;
+                let q = s0.round() as i32 + s1.round() as i32;
+                *brute.entry(q).or_insert(0.0) += bg[x] * t[x][y];
+            }
+        }
+        let total: f64 = brute.values().sum();
+        assert!((total - 1.0).abs() < 1e-12);
+        let mut tail = 0.0;
+        let mut brute_tail: BTreeMap<i32, f64> = BTreeMap::new();
+        for (&s, &p) in brute.iter().rev() {
+            tail += p;
+            brute_tail.insert(s, tail);
+        }
+        for (&s, &p) in &brute_tail {
+            assert!(
+                (null.pvalue(s) - p).abs() < 1e-12,
+                "score {s}: dp {} brute {}",
+                null.pvalue(s),
+                p
+            );
+        }
+        let _ = log_odds;
+    }
+
+    #[test]
+    fn markov1_charges_a_tract_for_being_a_tract() {
+        // Real promoters over-represent A/T homopolymer runs relative to the
+        // marginal, so a null that models them must charge a tract motif for
+        // sitting in one. The correction is two-sided: with the same transition
+        // matrix an *alternating* A/T motif becomes rarer, not commoner, so the
+        // model must not simply tighten everything (see the companion test).
+        let bg = [0.303, 0.197, 0.197, 0.303];
+        let mut t = [[0.0_f64; 4]; 4];
+        let self_p = 0.34;
+        let other = (1.0 - self_p) / 3.0;
+        for (a, row) in t.iter_mut().enumerate() {
+            for (b, cell) in row.iter_mut().enumerate() {
+                *cell = if a == b { self_p } else { other };
+            }
+        }
+        let tract = Pwm {
+            id: "M6".into(),
+            name: "polyA".into(),
+            matrix: vec![[0.85, 0.05, 0.05, 0.05]; 6],
+        };
+        let zero = Scanner::new(&tract, &bg, 10.0);
+        let m1 = Scanner::new_markov1(&tract, &bg, &t, 10.0);
+        assert!(
+            m1.min_pvalue() > zero.min_pvalue(),
+            "tract motif: m1 {} should be more demanding than zero-order {}",
+            m1.min_pvalue(),
+            zero.min_pvalue()
+        );
+        // The same sequence must therefore produce no more hits.
+        let tract_rich = b"AAAAAAAAAAAAAAAAAAAATTTTTTTTTTTTTTTTTTTT";
+        assert!(
+            m1.scan(tract_rich, 0.01, None, false).len()
+                <= zero.scan(tract_rich, 0.01, None, false).len()
+        );
+    }
+
+    #[test]
+    fn markov1_assessment_is_two_sided_not_merely_stricter() {
+        // With homopolymer attraction, an alternating A/T consensus is the rare
+        // pattern, so the dinucleotide null must be *less* demanding for it
+        // than the marginal null. A model that only ever tightens thresholds
+        // would be a bug, not a calibration.
+        let bg = [0.303, 0.197, 0.197, 0.303];
+        let mut t = [[0.0_f64; 4]; 4];
+        let self_p = 0.34;
+        let other = (1.0 - self_p) / 3.0;
+        for (a, row) in t.iter_mut().enumerate() {
+            for (b, cell) in row.iter_mut().enumerate() {
+                *cell = if a == b { self_p } else { other };
+            }
+        }
+        let mut matrix = Vec::new();
+        for j in 0..6 {
+            matrix.push(if j % 2 == 0 {
+                [0.85, 0.05, 0.05, 0.05]
+            } else {
+                [0.05, 0.05, 0.05, 0.85]
+            });
+        }
+        let alternating = Pwm {
+            id: "M8".into(),
+            name: "ATATAT".into(),
+            matrix,
+        };
+        let zero = Scanner::new(&alternating, &bg, 10.0);
+        let m1 = Scanner::new_markov1(&alternating, &bg, &t, 10.0);
+        assert!(
+            m1.min_pvalue() < zero.min_pvalue(),
+            "alternating motif: m1 {} should be less demanding than zero-order {}",
+            m1.min_pvalue(),
+            zero.min_pvalue()
+        );
+    }
+
+    #[test]
+    fn markov1_detects_consensus_and_coordinates_match() {
+        let bg = [0.25; 4];
+        let t = independent_transition(&bg);
+        let pwm = Pwm {
+            id: "M7".into(),
+            name: "AAGC".into(),
+            matrix: vec![
+                [0.97, 0.01, 0.01, 0.01],
+                [0.97, 0.01, 0.01, 0.01],
+                [0.01, 0.01, 0.97, 0.01],
+                [0.01, 0.97, 0.01, 0.01],
+            ],
+        };
+        let scanner = Scanner::new_markov1(&pwm, &bg, &t, 10.0);
+        let hits = scanner.scan(b"TTGCTTTT", 0.5, None, true);
         let minus = hits.iter().find(|h| h.strand == '-').expect("minus hit");
         assert_eq!(minus.start, 3);
         assert_eq!(minus.end, 6);

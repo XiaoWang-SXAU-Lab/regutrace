@@ -32,6 +32,9 @@ pub(crate) struct BackgroundModel {
     pub raw_counts: [u64; 4],
     pub ambiguous_bases: u64,
     pub pseudocount: f64,
+    /// `Some` only for the dinucleotide model: `transition[a][b]` is
+    /// `P(base = b | previous = a)`, strand-symmetric.
+    pub transition: Option<[[f64; 4]; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +102,7 @@ struct ScanKeyBase {
 impl ScanKeyBase {
     fn new(
         background: &[f64; 4],
+        transition: Option<&[[f64; 4]; 4]>,
         pvalue: f64,
         min_score: Option<f64>,
         both_strands: bool,
@@ -110,6 +114,19 @@ impl ScanKeyBase {
         prefix.update(SCAN_SCALE.to_bits().to_le_bytes());
         for value in background {
             prefix.update(value.to_bits().to_le_bytes());
+        }
+        // The null model is part of the scan identity: a cache entry computed
+        // under a zero-order null must never be reused for a dinucleotide one.
+        match transition {
+            None => prefix.update([0_u8]),
+            Some(matrix) => {
+                prefix.update([1_u8]);
+                for row in matrix {
+                    for value in row {
+                        prefix.update(value.to_bits().to_le_bytes());
+                    }
+                }
+            }
         }
         prefix.update(pvalue.to_bits().to_le_bytes());
         prefix.update(match min_score {
@@ -342,6 +359,7 @@ pub(crate) fn background_model(
             raw_counts: [0; 4],
             ambiguous_bases: 0,
             pseudocount: 0.0,
+            transition: None,
         }),
         "empirical" => {
             let mut counts = [0_u64; 4];
@@ -377,9 +395,89 @@ pub(crate) fn background_model(
                 raw_counts: counts,
                 ambiguous_bases: ambiguous,
                 pseudocount: 1.0,
+                transition: None,
             })
         }
-        other => bail!("--background-mode must be uniform or empirical, got {other}"),
+        "empirical_markov1" => {
+            // Same marginal as `empirical`, plus a strand-symmetric dinucleotide
+            // model. The zero-order null cannot charge an A/T-rich motif for the
+            // A/T tracts it sits in, which is why Dof-family motifs stay
+            // saturated after composition calibration alone.
+            let mut counts = [0_u64; 4];
+            let mut ambiguous = 0_u64;
+            let mut dinucleotide = [[0_u64; 4]; 4];
+            for promoter in promoters {
+                let mut previous: Option<usize> = None;
+                for &byte in &promoter.seq {
+                    match base_index(byte) {
+                        Some(index) => {
+                            counts[index] += 1;
+                            if let Some(prev) = previous {
+                                dinucleotide[prev][index] += 1;
+                            }
+                            previous = Some(index);
+                        }
+                        None => {
+                            ambiguous += 1;
+                            previous = None;
+                        }
+                    }
+                }
+            }
+            let total: u64 = counts.iter().sum();
+            if total == 0 {
+                bail!(
+                    "empirical_markov1 background requested but promoters contain no A/C/G/T bases"
+                );
+            }
+            let at = (counts[0] + counts[3]) as f64 / 2.0;
+            let cg = (counts[1] + counts[2]) as f64 / 2.0;
+            let denom = 2.0 * (at + cg) + 4.0;
+            let a = (at + 1.0) / denom;
+            let c = (cg + 1.0) / denom;
+            let values = [a, c, c, a];
+            // Complement index for A<->T and C<->G.
+            let complement = |i: usize| 3 - i;
+            let mut transition = [[0.0_f64; 4]; 4];
+            for x in 0..4 {
+                let mut row = [0.0_f64; 4];
+                let mut sum = 0.0;
+                for b in 0..4 {
+                    // Symmetrize so the reverse-strand scan sees the same model,
+                    // and add one pseudocount so every log-odds stays finite.
+                    let merged = (dinucleotide[x][b] as f64
+                        + dinucleotide[complement(x)][complement(b)] as f64)
+                        / 2.0;
+                    row[b] = merged + 1.0;
+                    sum += row[b];
+                }
+                if !sum.is_finite() || sum <= 0.0 {
+                    bail!("empirical_markov1 produced a degenerate transition row");
+                }
+                for b in 0..4 {
+                    transition[x][b] = row[b] / sum;
+                }
+            }
+            if values.iter().any(|value| !value.is_finite() || *value <= 0.0)
+                || transition
+                    .iter()
+                    .flatten()
+                    .any(|value| !value.is_finite() || *value <= 0.0)
+            {
+                bail!("empirical_markov1 produced a non-finite background");
+            }
+            Ok(BackgroundModel {
+                values,
+                mode: "empirical_promoter_markov1".to_string(),
+                raw_counts: counts,
+                ambiguous_bases: ambiguous,
+                pseudocount: 1.0,
+                transition: Some(transition),
+            })
+        }
+        other => {
+            bail!("--background-mode must be uniform, empirical or empirical_markov1, got {other}")
+        }
     }
 }
 
@@ -410,6 +508,17 @@ fn information_content(matrix: &[[f64; 4]]) -> f64 {
         .sum()
 }
 
+/// Bind a PWM to the scanner for the background in force. Keeping this in one
+/// place is what stops the null model and the score table from diverging.
+fn scanner_for(pwm: &pwm::Pwm, background: &BackgroundModel) -> scan::Scanner {
+    match &background.transition {
+        Some(transition) => {
+            scan::Scanner::new_markov1(pwm, &background.values, transition, SCAN_SCALE)
+        }
+        None => scan::Scanner::new(pwm, &background.values, SCAN_SCALE),
+    }
+}
+
 fn max_score(matrix: &[[f64; 4]], background: &[f64; 4]) -> f64 {
     matrix
         .iter()
@@ -429,7 +538,7 @@ fn build_groups(
     args: &Args,
     motif_to_tfs: &BTreeMap<String, Vec<&io::TfMotif>>,
     motif_by_id: &HashMap<String, pwm::Pwm>,
-    background: &[f64; 4],
+    background: &BackgroundModel,
     key_base: &ScanKeyBase,
 ) -> Vec<PwmGroup> {
     let mut groups = Vec::new();
@@ -459,7 +568,7 @@ fn build_groups(
                         .map(|tf| tf.tf_id.as_str())
                 })
                 .collect();
-            let min_pvalue = scan::Scanner::new(&pwm, background, SCAN_SCALE).min_pvalue();
+            let min_pvalue = scanner_for(&pwm, background).min_pvalue();
             groups.push(PwmGroup {
                 scan_key: key_base.key(&digest),
                 digest,
@@ -487,7 +596,7 @@ fn build_groups(
                 .flatten()
                 .map(|tf| tf.tf_id.as_str())
                 .collect();
-            let min_pvalue = scan::Scanner::new(&pwm, background, SCAN_SCALE).min_pvalue();
+            let min_pvalue = scanner_for(&pwm, background).min_pvalue();
             groups.push(PwmGroup {
                 scan_key: key_base.key(&digest),
                 digest,
@@ -565,6 +674,7 @@ pub(crate) fn run(
     let promoter_hash = promoter_set_hash(promoters);
     let key_base = ScanKeyBase::new(
         &background.values,
+        background.transition.as_ref(),
         args.pvalue,
         args.min_score,
         args.both_strands,
@@ -574,7 +684,7 @@ pub(crate) fn run(
         args,
         motif_to_tfs,
         motif_by_id,
-        &background.values,
+        &background,
         &key_base,
     );
     if groups.is_empty() {
@@ -665,13 +775,13 @@ pub(crate) fn run(
                 Some(hits) => hits,
                 None => {
                     let hits =
-                        scan_group(promoters, group, args, pool, &background.values)?;
+                        scan_group(promoters, group, args, pool, &background)?;
                     cache.store(&group.scan_key, &hits)?;
                     hits
                 }
             }
         } else {
-            scan_group(promoters, group, args, pool, &background.values)?
+            scan_group(promoters, group, args, pool, &background)?
         };
         executed_promoter_scans += promoters.len() as u64;
 
@@ -808,7 +918,7 @@ pub(crate) fn run(
     motif_ids.sort();
     for motif_id in motif_ids {
         let motif = motif_by_id.get(motif_id).expect("motif exists");
-        let scanner = scan::Scanner::new(motif, &background.values, SCAN_SCALE);
+        let scanner = scanner_for(motif, &background);
         let min_pvalue = scanner.min_pvalue();
         let mapped = motif_to_tfs.contains_key(motif_id);
         let hits = *motif_id_hits.get(motif_id).unwrap_or(&0);
@@ -1040,10 +1150,18 @@ pub(crate) fn run(
                 // computed under. Recorded here so a result can never be read
                 // without knowing which null produced it.
                 "calibrated_to_promoter_composition": background.mode.starts_with("empirical"),
+                // Present only for the dinucleotide model.
+                "transition_acgt": background.transition.as_ref().map(|matrix| {
+                    matrix.iter().map(|row| row.to_vec()).collect::<Vec<_>>()
+                }),
+                "order": if background.transition.is_some() { 1 } else { 0 },
             },
             "null_model": {
                 "calibrated": background.mode.starts_with("empirical"),
-                "description": if background.mode.starts_with("empirical") {
+                "order": if background.transition.is_some() { 1 } else { 0 },
+                "description": if background.mode.ends_with("markov1") {
+                    "strand-symmetric first-order (dinucleotide) null fitted to the scanned promoters: P(base | previous base)"
+                } else if background.mode.starts_with("empirical") {
                     "strand-symmetric zero-order null fitted to the scanned promoter A/C/G/T composition"
                 } else {
                     "uniform i.i.d. null (0.25 per base); p-values are not calibrated to the species base composition"
@@ -1138,9 +1256,9 @@ fn scan_group(
     group: &PwmGroup,
     args: &Args,
     pool: Option<&rayon::ThreadPool>,
-    background: &[f64; 4],
+    background: &BackgroundModel,
 ) -> Result<Vec<Vec<scan::RawHit>>> {
-    let scanner = scan::Scanner::new(&group.pwm, background, SCAN_SCALE);
+    let scanner = scanner_for(&group.pwm, background);
     Ok(match pool {
         Some(pool) => pool.install(|| {
             promoters

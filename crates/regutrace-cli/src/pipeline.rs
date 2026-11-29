@@ -549,11 +549,14 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         None if opts.contains_key("--background") => "uniform".to_string(),
         None => "empirical".to_string(),
     };
-    if !matches!(background_mode.as_str(), "uniform" | "empirical") {
-        bail!("--background-mode must be uniform or empirical");
+    if !matches!(
+        background_mode.as_str(),
+        "uniform" | "empirical" | "empirical_markov1"
+    ) {
+        bail!("--background-mode must be uniform, empirical or empirical_markov1");
     }
-    if background_mode == "empirical" && opts.contains_key("--background") {
-        bail!("--background and --background-mode empirical are mutually exclusive");
+    if background_mode != "uniform" && opts.contains_key("--background") {
+        bail!("--background and --background-mode {background_mode} are mutually exclusive");
     }
     let reuse_exact_pwm = bool_option(&opts, "--reuse-exact-pwm");
     let phase3_artifacts = bool_option(&opts, "--phase3-artifacts");

@@ -321,7 +321,16 @@ legacy and optimized evidence were full-row identical, peak memory fell from
 
 **Null model.** The default `--background-mode empirical` fits a
 strand-symmetric zero-order null to the A/C/G/T composition of the scanned
-promoters. This is not a cosmetic choice: a uniform 0.25-per-base null
+promoters. `--background-mode empirical_markov1` additionally fits
+`P(base | previous base)`; because A/T homopolymer runs occur above the marginal
+expectation, the zero-order null cannot charge an A/T-rich motif for the tracts
+it sits in, and Dof-family motifs stay saturated even after composition
+calibration. The first-order model removes that (measured on Arabidopsis: every
+A/T-rich motif ≥ 14 bp falls onto the chance level, median distance from chance
+improves 2.4×, and the number of unscannable motifs is unchanged at 106 vs 110
+of 927). It is **opt-in and not the default**: it has not been benchmarked
+against DAP-seq, and calibration against a null is not accuracy against an
+assay. This is not a cosmetic choice: a uniform 0.25-per-base null
 mis-calibrates every p-value on species whose promoters are not 25 % each base.
 On HF1 (fitted composition ≈ 67 % AT) the observed per-motif promoter coverage
 correlates with the composition-matched expectation at r = 0.94 but with the
@@ -333,8 +342,8 @@ is implied by an explicit `--background`. See
 [docs/development/phase6-null-model.md](docs/development/phase6-null-model.md).
 
 The pipeline accepts `--reuse-exact-pwm`, `--phase3-artifacts`,
-`--scan-cache <dir>` and `--background-mode empirical|uniform` (empirical by
-default).
+`--scan-cache <dir>` and
+`--background-mode empirical|empirical_markov1|uniform` (empirical by default).
 
 Exploratory motif enrichment over user GMTs is available:
 

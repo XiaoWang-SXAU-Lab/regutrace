@@ -204,8 +204,10 @@ IDENTIFY-TFS OPTIONS:\n\
   --pvalue <p>            PWM hit p-value cutoff (default 1e-4)\n\
   --min-score <s>         minimum PWM score (log2 odds; for benchmarks)\n\
   --background <A,C,G,T>  base probabilities for --background-mode uniform\n\
-  --background-mode <m>   empirical (default) or uniform; empirical fits a\n\
-                          strand-symmetric zero-order null to the promoters\n\
+  --background-mode <m>   empirical (default), empirical_markov1 or uniform.\n\
+                          empirical fits a strand-symmetric zero-order null to\n\
+                          the promoters; empirical_markov1 also models the\n\
+                          previous base, so A/T tracts are charged\n\
   --reuse-exact-pwm       scan one representative per bit-identical PWM matrix\n\
   --scan-cache <dir>      persistent per-PWM scan cache keyed by all scan inputs\n\
   --sites-out <tsv>       write one row per unique PWM site (not per TF)\n\
@@ -324,8 +326,10 @@ fn parse_scan_args(args: &[String]) -> Result<Args> {
             }
             "--background-mode" => {
                 let value = it.next().context("--background-mode needs a value")?;
-                if value != "uniform" && value != "empirical" {
-                    bail!("--background-mode must be uniform or empirical, got {value}");
+                if value != "uniform" && value != "empirical" && value != "empirical_markov1" {
+                    bail!(
+                        "--background-mode must be uniform, empirical or empirical_markov1, got {value}"
+                    );
                 }
                 a.background_mode = value.to_string();
                 a.background_mode_explicit = true;
@@ -425,8 +429,11 @@ fn parse_scan_args(args: &[String]) -> Result<Args> {
     if a.background_explicit && !a.background_mode_explicit {
         a.background_mode = "uniform".to_string();
     }
-    if a.background_mode == "empirical" && a.background_explicit {
-        bail!("--background and --background-mode empirical are mutually exclusive");
+    if a.background_mode != "uniform" && a.background_explicit {
+        bail!(
+            "--background and --background-mode {} are mutually exclusive",
+            a.background_mode
+        );
     }
     if let Some(out) = &a.out {
         for (label, path) in [
@@ -3938,6 +3945,28 @@ ACGTACGTACGT
         .unwrap();
         assert_eq!(args.background_mode, "uniform");
         assert!(!args.uses_phase3_scan());
+    }
+
+    #[test]
+    fn markov1_background_mode_is_accepted_and_routes_to_phase3() {
+        let args = parse_scan_args(&[
+            "--background-mode".to_owned(),
+            "empirical_markov1".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(args.background_mode, "empirical_markov1");
+        assert!(args.uses_phase3_scan());
+    }
+
+    #[test]
+    fn markov1_mode_rejects_an_explicit_background() {
+        assert!(parse_scan_args(&[
+            "--background".to_owned(),
+            "0.3,0.2,0.2,0.3".to_owned(),
+            "--background-mode".to_owned(),
+            "empirical_markov1".to_owned(),
+        ])
+        .is_err());
     }
 
     #[test]
