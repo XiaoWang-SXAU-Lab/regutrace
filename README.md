@@ -20,8 +20,8 @@ The default plant workflow uses PlantTFHunter family rules and same-family
 reciprocal protein best hits to transfer a representative JASPAR 2024 motif
 before scanning local promoters. The plant reference contains 615 protein
 donors covering multiple species. The dashboard accepts a genome, GFF3, CDS
-or protein FASTA, and a gene annotation table. Other reference packs provide
-taxon-specific rules for budding yeast, nematodes, and Drosophila.
+or protein FASTA, and a gene annotation table. ReguTrace is scoped to plant genomes; the
+bundled reference pack is for plants.
 
 See [NEWS](NEWS.md) for changes and HF1 coverage.
 
@@ -95,8 +95,8 @@ flowchart LR
 - A plant, animal, or fungal label alone is not enough to identify every TF.
   Automatic identification requires the matching HMM models and family rules
   supplied by a reference pack.
-- The installed beta packs cover plants, yeast, nematodes, and *Drosophila*;
-  other kingdoms and taxa do not automatically inherit those rules.
+- ReguTrace is scoped to plants. The bundled reference pack is
+  `plant-jaspar-2024-rbh`; non-plant taxa are not supported.
 - The dashboard defaults to reference-pack mode. Manual motif-only scan is an
   advanced custom scan, cannot identify TF genes by itself, and is marked as
   motif-only rather than a WGCNA prior.
