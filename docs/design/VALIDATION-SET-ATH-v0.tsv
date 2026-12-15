@@ -1,0 +1,7 @@
+tf_agi	tf_symbol	target_agi	target_symbol	direct_binding_evidence	functional_evidence	pmid	status	notes
+AT4G01720	WRKY47	AT1G11190	BFN1	EMSA; ChIP-qPCR	dual-luciferase activation	38861819	accepted	W-box fragments in promoter (abstract)
+AT4G01720	WRKY47	AT1G79320	MC6	EMSA; ChIP-qPCR	dual-luciferase activation	38861819	accepted	W-box fragments in promoter (abstract)
+AT2G47190	MYB2	AT5G50260	CEP1	EMSA	transcriptional activation assay	35408924	accepted	AGI from paper text
+AT4G37260	MYB73	AT4G34520	FAE1 (KCS18)	EMSA	promoter activity repression	39704290	accepted	AGI verified via Ensembl
+AT5G65310	HB5	AT1G04550	BDL (IAA12)	EMSA	transcriptional repression of BDL	23682118	accepted	EMSA shift on BDL promoter fragment (full-text Results); confirm the exact fragment before final use
+AT2G47190	MYB2	NA	beta-VPE	EMSA	transcriptional activation assay	35408924	unresolved	AGI not given in the paper text; excluded until resolved
