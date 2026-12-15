@@ -11,3 +11,12 @@
 - 结论：ATRM 候选只能作为待全文核对的候选池，不能直接作为验证集。
 - **定稿候选文件（2026-12-15，Windows 重生成）**：同步盘 `reference/regutrace-validation-2026-12-15/atrm_direct_candidates_v1.tsv`（312 对、110 TF、184 靶基因、397 PMID，231 个有 PMCID；摘要命中直接结合方法）。该目录 README 说明生成方法与用法。**以后测试统一用这份。**
 - 旧记录（不再使用）：办公室 Mac 初次粗筛得到 296→280 对（98 TF/350 PMID），候选池文件只存在 Mac 本地，未保留；摘要级 563/634/234 的粗分数值为当时口径。
+
+## 前 25 对全文核对与去留（2026-12-15，AI 辅助初读）
+
+数据见同步盘 `reference/regutrace-validation-2026-12-15/triage_top25.txt` 与 `triage_top25_review.md`。**用户决定：不做全量 312 对核对，以前 25 对结果往下走。**
+
+- 写入验证集（6 对，accepted）：LHY→TOC1、MYC2→SPA1、MYC2→RD22、EGL3→GL2、EGL3→CPC、EGL3→ETC1（后三对为 GL3 直接结合启动子 + EGL3 复合体激活，notes 已注明；进入最终统计前建议人工复核原文）。
+- 部分支持、暂不写入：EGL3→TRY（只有复合体激活证据，无直接结合句）。
+- 未确认/排除：LHY→CRY2（仅 inference 陈述）、LHY→GI（只有 GI/ELF3 描述）、MYC2→JR1（只有突变体表达变化）、MYC2→PDF1.2（只有表达调控）。
+- 无全文无法判断（14 对）：11 对无 PMCID；3 对有 PMCID 但未匹配到靶基因别名（PIF3→CH1、PIF3→GUN5、MYC2→ATHCHIB；可换别名再查）。
