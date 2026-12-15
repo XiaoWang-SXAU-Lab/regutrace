@@ -333,10 +333,53 @@ fn independent_site_count(intervals: &mut Vec<(i64, i64)>) -> usize {
     count
 }
 
+/// Read `motif_thresholds.tsv` (columns `motif_id`, `t`, `k`, ...) written by
+/// `regutrace thresholds`. Only valid (finite t > 0, k >= 1) rows are accepted.
+fn read_thresholds_file(path: &Path) -> Result<BTreeMap<String, (f64, usize)>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read thresholds {}", path.display()))?;
+    let mut lines = text.lines();
+    let header = lines.next().context("thresholds file is empty")?;
+    let cols: Vec<&str> = header.split('\t').map(|s| s.trim()).collect();
+    let find = |name: &str| cols.iter().position(|c| *c == name);
+    let (mid_col, t_col, k_col) = (
+        find("motif_id").context("thresholds file lacks motif_id column")?,
+        find("t").context("thresholds file lacks t column")?,
+        find("k").context("thresholds file lacks k column")?,
+    );
+    let mut out = BTreeMap::new();
+    for (i, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() <= mid_col.max(t_col).max(k_col) {
+            bail!("thresholds line {} has too few columns", i + 2);
+        }
+        let motif = f[mid_col].trim();
+        if motif.is_empty() {
+            continue;
+        }
+        let t: f64 = f[t_col].trim().parse().with_context(|| format!("invalid t on thresholds line {}", i + 2))?;
+        let k: usize = f[k_col].trim().parse().with_context(|| format!("invalid k on thresholds line {}", i + 2))?;
+        if !t.is_finite() || t <= 0.0 {
+            bail!("thresholds t must be finite and > 0 (line {})", i + 2);
+        }
+        if k == 0 {
+            bail!("thresholds k must be >= 1 (line {})", i + 2);
+        }
+        out.insert(motif.to_string(), (t, k));
+    }
+    if out.is_empty() {
+        bail!("thresholds file has no rows");
+    }
+    Ok(out)
+}
+
 fn aggregate_motif_target(
     conn: &Connection,
     sites: &Path,
     mode: SiteCountMode,
+    thresholds: Option<&BTreeMap<String, (f64, usize)>>,
 ) -> Result<usize> {
     conn.execute(
         "CREATE TEMP TABLE raw_site (
@@ -393,6 +436,30 @@ fn aggregate_motif_target(
     }
     conn.execute("COMMIT", [])?;
 
+    // T3: per-motif decoy-calibrated thresholds. Sites above the motif's t are
+    // removed before counting; a motif listed in the file must then reach its
+    // own k independent sites. Motifs missing from the file keep the previous
+    // behaviour (global --min-sites gate only).
+    if let Some(map) = thresholds {
+        conn.execute(
+            "CREATE TEMP TABLE motif_thresholds (motif_id TEXT PRIMARY KEY, t REAL NOT NULL, k INTEGER NOT NULL)",
+            [],
+        )?;
+        for (motif, (t, k)) in map {
+            conn.execute(
+                "INSERT OR REPLACE INTO motif_thresholds VALUES (?,?,?)",
+                params![motif, *t, *k as i64],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM raw_site WHERE p_value > COALESCE(
+                (SELECT t FROM motif_thresholds WHERE motif_thresholds.motif_id = raw_site.motif_id),
+                1e308
+            )",
+            [],
+        )?;
+    }
+
     match mode {
         SiteCountMode::Overlapping => {
             conn.execute(
@@ -404,6 +471,16 @@ fn aggregate_motif_target(
             )?;
         }
         SiteCountMode::Independent => merge_independent_sites(conn)?,
+    }
+
+    if thresholds.is_some() {
+        // Keep (motif, target) rows reaching the motif's own k; unlisted motifs
+        // have COALESCE k = 0 here and are gated later by --min-sites.
+        conn.execute(
+            "DELETE FROM motif_target WHERE n_sites < COALESCE(
+                (SELECT k FROM motif_thresholds WHERE motif_thresholds.motif_id = motif_target.motif_id), 0)",
+            [],
+        )?;
     }
 
     conn.execute("DROP TABLE raw_site", [])?;
@@ -689,11 +766,24 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
     conn.execute("CREATE INDEX IF NOT EXISTS promoter_gene ON promoter(gene_id)", [])?;
     let registry_count = registry(&conn, &motifs, motif_metadata.as_deref())?;
     let scan_config_count = scan_config(&conn, &scan_manifest)?;
-    aggregate_motif_target(&conn, &sites, site_count_mode)?;
+    let thresholds = match opts.get("--thresholds") {
+        Some(p) if !p.trim().is_empty() => Some(read_thresholds_file(Path::new(p.trim()))?),
+        _ => None,
+    };
+    aggregate_motif_target(&conn, &sites, site_count_mode, thresholds.as_ref())?;
     // Filter the normalized layer as well as pairs: downstream all/best/reps
     // queries reconstruct associations from motif_target and must not revive
-    // targets excluded from this exported background.
-    conn.execute("DELETE FROM motif_target WHERE n_sites < ?", [min_sites as i64])?;
+    // targets excluded from this exported background. With --thresholds, listed
+    // motifs already passed their per-motif k; --min-sites only gates unlisted
+    // motifs.
+    if thresholds.is_some() {
+        conn.execute(
+            "DELETE FROM motif_target WHERE motif_id NOT IN (SELECT motif_id FROM motif_thresholds) AND n_sites < ?",
+            [min_sites as i64],
+        )?;
+    } else {
+        conn.execute("DELETE FROM motif_target WHERE n_sites < ?", [min_sites as i64])?;
+    }
     let motif_target_count: i64 = conn.query_row("SELECT COUNT(*) FROM motif_target", [], |r| r.get(0))?;
 
     conn.execute(
@@ -777,13 +867,21 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
     // Optional key: pre-2026-11 artifacts have no `site_count_mode` and must keep validating, so
     // this is recorded for new builds without entering the required-key contract.
     meta.push(("site_count_mode", serde_json::json!(site_count_mode.as_str())));
-    meta.push(("target_admission", serde_json::json!({
+    let mut target_admission = serde_json::json!({
         "min_sites_per_motif": min_sites,
         "site_count_mode": site_count_mode.as_str(),
         "scope": if min_sites > 1 { "filtered" } else { "all" },
         "applies_to": ["motif_target", "pairs", "tf_catalogue.target_count"],
         "experimental_validation": false
-    })));
+    });
+    if let Some(p) = opts.get("--thresholds") {
+        if !p.trim().is_empty() {
+            target_admission["thresholds_file"] = serde_json::json!(Path::new(p.trim()).file_name().map(|v| v.to_string_lossy().into_owned()));
+            target_admission["gene_level_thresholds"] = serde_json::json!(true);
+            target_admission["listed_motifs"] = serde_json::json!(thresholds.as_ref().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    meta.push(("target_admission", target_admission));
     for (key, value) in meta {
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES (?,?)",
@@ -835,7 +933,7 @@ mod tests {
             }
         }
         let conn = Connection::open_in_memory().unwrap();
-        aggregate_motif_target(&conn, &path, mode).unwrap();
+        aggregate_motif_target(&conn, &path, mode, None).unwrap();
         let mut stmt = conn
             .prepare("SELECT motif_id, target_id, n_sites, best_p, best_score FROM motif_target ORDER BY motif_id, target_id")
             .unwrap();
@@ -855,6 +953,72 @@ mod tests {
         assert!(SiteCountMode::parse("nonsense").is_err());
         assert!(SiteCountMode::parse("independent").is_ok());
         assert!(SiteCountMode::parse("overlapping").is_ok());
+    }
+
+    #[test]
+    fn threshold_file_applies_per_motif_t_and_k() {
+        // M1: t=1e-5, k=2. G1 has 2 independent sites <= t (keep); G2 has an
+        // overlapping pair (independent count 1, drop); G3 has p > t (drop).
+        // M2: t=1e-4, k=1. G4 passes; G5 p=1e-3 > t (drop).
+        let rows = [
+            ("M1", "G1", "10", "17", "5.0", "1e-6"),
+            ("M1", "G1", "18", "25", "5.0", "1e-5"),
+            ("M1", "G2", "10", "17", "5.0", "1e-5"),
+            ("M1", "G2", "15", "22", "5.0", "5e-6"),
+            ("M1", "G3", "10", "17", "5.0", "1e-4"),
+            ("M2", "G4", "10", "17", "5.0", "1e-5"),
+            ("M2", "G5", "10", "17", "5.0", "1e-3"),
+        ];
+        let dir = std::env::temp_dir().join(format!("regutrace_bg_thresholds_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sites.tsv");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "motif_ids\tgene_id\thit_start\thit_end\tscore\tp_value").unwrap();
+            for (m, g, s, e, score, p) in rows {
+                writeln!(file, "{m}\t{g}\t{s}\t{e}\t{score}\t{p}").unwrap();
+            }
+        }
+        let thresholds = BTreeMap::from([
+            ("M1".to_string(), (1e-5_f64, 2_usize)),
+            ("M2".to_string(), (1e-4_f64, 1_usize)),
+        ]);
+        let conn = Connection::open_in_memory().unwrap();
+        aggregate_motif_target(&conn, &path, SiteCountMode::Independent, Some(&thresholds)).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT motif_id, target_id, n_sites FROM motif_target ORDER BY motif_id, target_id")
+            .unwrap();
+        let got: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("M1".to_string(), "G1".to_string(), 2),
+                ("M2".to_string(), "G4".to_string(), 1),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn threshold_file_parser_validates_values() {
+        let dir = std::env::temp_dir().join(format!("regutrace_bg_thrparse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.tsv");
+        std::fs::write(&ok, "motif_id\tt\tk\tE_gene\nM1\t1e-5\t2\t0.01\n").unwrap();
+        let m = read_thresholds_file(&ok).unwrap();
+        assert_eq!(m["M1"], (1e-5, 2));
+        let bad = dir.join("bad.tsv");
+        std::fs::write(&bad, "motif_id\tt\tk\nM1\t0\t2\n").unwrap();
+        assert!(read_thresholds_file(&bad).is_err());
+        std::fs::write(&bad, "motif_id\tt\tk\nM1\t1e-5\t0\n").unwrap();
+        assert!(read_thresholds_file(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
