@@ -8,10 +8,14 @@ word promoter. Output is for manual reading, not an automatic verdict.
 """
 import csv, json, os, re, sys, time, urllib.parse, urllib.request
 
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
 BASE = os.environ.get("ATRM_DATA_DIR", os.path.expanduser("~/Bio-info-PRJ/_rsWGCNA-local/external/atrm"))
 FT_DIR = os.path.join(BASE, "fulltext")
-PROXY = urllib.request.ProxyHandler({"https": "http://127.0.0.1:7890", "http": "http://127.0.0.1:7890"})
-OPENER = urllib.request.build_opener(PROXY)
+# Connect directly (or through HTTP(S)_PROXY from the environment when set).
+OPENER = urllib.request.build_opener()
 
 METHOD = re.compile(
     r"EMSA|electrophoretic mobility|gel shift|gel mobility|yeast one-hybrid|Y1H|"
@@ -26,14 +30,29 @@ def fetch_pmc(pmcid):
     path = os.path.join(FT_DIR, pmcid + ".xml")
     if os.path.exists(path) and os.path.getsize(path) > 1000:
         return open(path, encoding="utf-8", errors="ignore").read()
-    url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
-    try:
-        data = OPENER.open(url, timeout=120).read().decode("utf-8", "ignore")
-    except Exception as e:
-        print(f"# fetch failed {pmcid}: {str(e)[:60]}", file=sys.stderr)
+    urls = [
+        f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML",
+        f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id={pmcid[3:]}&rettype=xml",
+    ]
+    data = ""
+    last_err = ""
+    for url in urls:
+        for attempt in range(2):
+            try:
+                data = OPENER.open(url, timeout=120).read().decode("utf-8", "ignore")
+                if len(data) > 1000:
+                    break
+                last_err = f"short response {len(data)}"
+            except Exception as e:
+                last_err = str(e)[:60]
+            data = ""
+            time.sleep(1 + attempt)
+        if data:
+            break
+    if not data:
+        print(f"# fetch failed {pmcid}: {last_err}", file=sys.stderr)
         return ""
-    if len(data) > 1000:
-        open(path, "w", encoding="utf-8").write(data)
+    open(path, "w", encoding="utf-8").write(data)
     return data
 
 

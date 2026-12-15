@@ -5,3 +5,5 @@ AT2G47190	MYB2	AT5G50260	CEP1	EMSA	transcriptional activation assay	35408924	acc
 AT4G37260	MYB73	AT4G34520	FAE1 (KCS18)	EMSA	promoter activity repression	39704290	accepted	AGI verified via Ensembl
 AT5G65310	HB5	AT1G04550	BDL (IAA12)	EMSA	transcriptional repression of BDL	23682118	accepted	EMSA shift on BDL promoter fragment (full-text Results); confirm the exact fragment before final use
 AT2G47190	MYB2	NA	beta-VPE	EMSA	transcriptional activation assay	35408924	unresolved	AGI not given in the paper text; excluded until resolved
+AT2G18300	HBI1	AT1G74670	GASA6	ChIP-qPCR; EMSA	protoplast transactivation assay	33963401	accepted	E-box CACATG/CATGTG in GASA6 promoter; BEE2 also binds same promoter (not added); added 2026-12-15
+AT1G56010	NAC1	AT2G36010	E2Fa	ChIP-qPCR; EMSA; Y1H	protoplast LUC repression; e2fa rescues nac1 phenotype	36293114	accepted	E2Fa = AT2G36010 (TAIR cell cycle gene family; NCBI official symbol E2F3, aliases ATE2FA/E2FA); added 2026-12-15
