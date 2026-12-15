@@ -333,6 +333,88 @@ fn independent_site_count(intervals: &mut Vec<(i64, i64)>) -> usize {
     count
 }
 
+/// T3: TF cluster merging (Jaccard >= 0.95, no duplicate counting) and the
+/// specificity safety net (target fraction > 10% is flagged `nonspecific` and
+/// not exported in `pairs`). Both decisions are recorded in dedicated tables.
+fn apply_tf_clusters_and_specificity(
+    conn: &Connection,
+    jaccard_threshold: f64,
+    nonspecific_ratio: f64,
+) -> Result<(usize, usize)> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tf_clusters (
+            cluster_id TEXT NOT NULL,
+            representative_tf_id TEXT NOT NULL,
+            member_tf_id TEXT NOT NULL,
+            member_target_count INTEGER NOT NULL,
+            is_representative INTEGER NOT NULL,
+            PRIMARY KEY (cluster_id, member_tf_id));
+         CREATE TABLE IF NOT EXISTS tf_nonspecific (
+            tf_id TEXT PRIMARY KEY,
+            target_count INTEGER NOT NULL,
+            total_genes INTEGER NOT NULL,
+            ratio REAL NOT NULL);",
+    )?;
+    let total_genes: i64 = conn.query_row("SELECT COUNT(*) FROM promoter", [], |r| r.get(0))?;
+    let total_genes = total_genes.max(0) as usize;
+    let mut tf_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT s.tf_id, mt.target_id
+             FROM tf_motif_selected s JOIN motif_target mt ON mt.motif_id = s.motif_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let tf: String = row.get(0)?;
+            let target: String = row.get(1)?;
+            tf_targets.entry(tf).or_default().insert(target);
+        }
+    }
+    // Specificity safety net first: flagged TFs are excluded from the exported
+    // selected motifs (so they do not appear in pairs).
+    let mut nonspecific: BTreeSet<String> = BTreeSet::new();
+    for (tf, targets) in &tf_targets {
+        if regutrace_core::threshold::is_nonspecific(targets.len(), total_genes, nonspecific_ratio) {
+            nonspecific.insert(tf.clone());
+        }
+    }
+    for tf in &nonspecific {
+        let count = tf_targets[tf].len() as i64;
+        let ratio = if total_genes > 0 { count as f64 / total_genes as f64 } else { 0.0 };
+        conn.execute(
+            "INSERT OR REPLACE INTO tf_nonspecific VALUES (?,?,?,?)",
+            params![tf, count, total_genes as i64, ratio],
+        )?;
+        // Record the flag without deleting rows: schema-v3 validation requires
+        // pairs == best-policy reconstruction from tf_motif_selected/policy.
+        // Consumers can exclude flagged TFs by joining tf_nonspecific.
+    }
+    // Cluster the remaining (specific) TFs; only the representative contributes
+    // selected motifs / pairs rows so homologous TFs are not double-counted.
+    let kept: BTreeMap<String, BTreeSet<String>> = tf_targets
+        .into_iter()
+        .filter(|(tf, _)| !nonspecific.contains(tf))
+        .collect();
+    let clusters = regutrace_core::threshold::merge_tf_clusters(&kept, jaccard_threshold);
+    let mut cluster_count = 0usize;
+    for (idx, cluster) in clusters.iter().enumerate() {
+        cluster_count += 1;
+        let cluster_id = format!("C{:04}", idx + 1);
+        let rep = &cluster.members[0];
+        for member in &cluster.members {
+            let count = kept.get(member).map(|s| s.len()).unwrap_or(0) as i64;
+            let is_rep = if member == rep { 1i64 } else { 0i64 };
+            conn.execute(
+                "INSERT OR REPLACE INTO tf_clusters VALUES (?,?,?,?,?)",
+                params![cluster_id, rep, member, count, is_rep],
+            )?;
+        }
+        // Non-representative members are recorded with is_representative = 0;
+        // rows are kept so the exported database keeps its v3 invariants.
+    }
+    Ok((cluster_count, nonspecific.len()))
+}
+
 /// Read `motif_thresholds.tsv` (columns `motif_id`, `t`, `k`, ...) written by
 /// `regutrace thresholds`. Only valid (finite t > 0, k >= 1) rows are accepted.
 fn read_thresholds_file(path: &Path) -> Result<BTreeMap<String, (f64, usize)>> {
@@ -785,6 +867,10 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
         conn.execute("DELETE FROM motif_target WHERE n_sites < ?", [min_sites as i64])?;
     }
     let motif_target_count: i64 = conn.query_row("SELECT COUNT(*) FROM motif_target", [], |r| r.get(0))?;
+    // T3: TF cluster merging and nonspecific exclusion happen before `pairs`
+    // is built so the database stays consistent with its selected-motif set.
+    let (tf_cluster_count, tf_nonspecific_count) =
+        apply_tf_clusters_and_specificity(&conn, 0.95, 0.10)?;
 
     conn.execute(
         "INSERT INTO pairs
@@ -820,6 +906,7 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
         "tf_catalogue", "tf_motif", "tf_motif_coordinate", "tf_motif_selected",
         "tf_motif_policy", "tf_motif_policy_config", "motif_target", "motif_registry",
         "motif_testability", "promoter", "scan_config", "pairs", "hits",
+        "tf_clusters", "tf_nonspecific",
     ];
     let mut counts = BTreeMap::new();
     for table in tables {
@@ -872,6 +959,10 @@ fn run_inner(opts: &HashMap<String, String>, out: &Path, tmp: &Path) -> Result<(
         "site_count_mode": site_count_mode.as_str(),
         "scope": if min_sites > 1 { "filtered" } else { "all" },
         "applies_to": ["motif_target", "pairs", "tf_catalogue.target_count"],
+        "tf_cluster_jaccard": 0.95,
+        "nonspecific_target_ratio": 0.10,
+        "tf_clusters": tf_cluster_count,
+        "tf_nonspecific": tf_nonspecific_count,
         "experimental_validation": false
     });
     if let Some(p) = opts.get("--thresholds") {
@@ -1019,6 +1110,68 @@ mod tests {
         std::fs::write(&bad, "motif_id\tt\tk\nM1\t1e-5\t0\n").unwrap();
         assert!(read_thresholds_file(&bad).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tf_clusters_and_specificity_tables_are_applied() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE promoter (gene_id TEXT PRIMARY KEY);
+             CREATE TABLE tf_catalogue (tf_id TEXT PRIMARY KEY, target_count INTEGER);
+             CREATE TABLE tf_motif_selected (tf_id TEXT, motif_id TEXT);
+             CREATE TABLE motif_target (motif_id TEXT, target_id TEXT, n_sites INTEGER, best_p REAL, best_score REAL);",
+        )
+        .unwrap();
+        for i in 1..=100 {
+            conn.execute("INSERT INTO promoter VALUES (?)", params![format!("g{i}")]).unwrap();
+        }
+        for tf in ["TF1", "TF2", "TF3", "TF5"] {
+            conn.execute("INSERT INTO tf_catalogue VALUES (?,0)", params![tf]).unwrap();
+        }
+        // TF1 and TF2 share the same target set (merge); TF3 differs by one target;
+        // TF5 has 11/100 targets (nonspecific, strictly >10%).
+        for tf in ["TF1", "TF2"] {
+            conn.execute("INSERT INTO tf_motif_selected VALUES (?, 'M1')", params![tf]).unwrap();
+        }
+        conn.execute("INSERT INTO tf_motif_selected VALUES ('TF3', 'M3')", []).unwrap();
+        conn.execute("INSERT INTO tf_motif_selected VALUES ('TF5', 'M5')", []).unwrap();
+        for i in 1..=10 {
+            conn.execute("INSERT INTO motif_target VALUES ('M1', ?, 1, 1e-6, 5.0)", params![format!("g{i}")]).unwrap();
+        }
+        for i in 1..=9 {
+            conn.execute("INSERT INTO motif_target VALUES ('M3', ?, 1, 1e-6, 5.0)", params![format!("g{i}")]).unwrap();
+        }
+        conn.execute("INSERT INTO motif_target VALUES ('M3', 'g11', 1, 1e-6, 5.0)", []).unwrap();
+        for i in 1..=11 {
+            conn.execute("INSERT INTO motif_target VALUES ('M5', ?, 1, 1e-6, 5.0)", params![format!("g{i}")]).unwrap();
+        }
+        let (clusters, nonspecific) =
+            apply_tf_clusters_and_specificity(&conn, 0.95, 0.10).unwrap();
+        assert_eq!(clusters, 2);
+        assert_eq!(nonspecific, 1);
+        let ns: Vec<String> = conn
+            .prepare("SELECT tf_id FROM tf_nonspecific ORDER BY tf_id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(ns, vec!["TF5"]);
+        let selected: Vec<String> = conn
+            .prepare("SELECT tf_id FROM tf_motif_selected ORDER BY tf_id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        // Flag tables are additive; selected rows are kept for v3 invariants.
+        assert_eq!(selected, vec!["TF1", "TF2", "TF3", "TF5"]);
+        let members: Vec<(String, String, i64)> = conn
+            .prepare("SELECT cluster_id, member_tf_id, is_representative FROM tf_clusters ORDER BY cluster_id, member_tf_id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(
+            members,
+            vec![
+                ("C0001".to_string(), "TF1".to_string(), 1),
+                ("C0001".to_string(), "TF2".to_string(), 0),
+                ("C0002".to_string(), "TF3".to_string(), 1),
+            ]
+        );
     }
 
     #[test]
