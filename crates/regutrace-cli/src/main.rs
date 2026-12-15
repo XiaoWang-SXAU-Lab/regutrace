@@ -33,6 +33,7 @@ mod pipeline;
 mod plant_tfs;
 mod registry;
 mod scan_phase3;
+mod thresholds;
 mod trace;
 
 struct Args {
@@ -3387,6 +3388,7 @@ fn main() {
         Some("validate") => cmd_validate(&args[1..]),
         Some("pipeline") => pipeline::run(&args[1..]),
         Some("background") => background::run(&args[1..]),
+        Some("thresholds") => thresholds::run(&args[1..]),
         Some("trace") => trace::run(&args[1..]),
         Some("import") => cmd_import(&args[1..]),
         Some("export") => cmd_export(&args[1..]),

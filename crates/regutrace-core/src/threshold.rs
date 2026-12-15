@@ -185,6 +185,43 @@ pub fn select_threshold(
     Ok(best)
 }
 
+/// Same selection rule as `select_threshold`, but over per-decoy site lists
+/// (uses the independent-site count for E(t, k)).
+pub fn select_threshold_sites(
+    decoy: &[Vec<Site>],
+    grid_t: &[f64],
+    grid_k: &[usize],
+    alpha: f64,
+    promoter_len: usize,
+) -> Result<Option<ThresholdChoice>> {
+    validate_alpha(alpha)?;
+    for &k in grid_k {
+        validate_k(k)?;
+    }
+    for &t in grid_t {
+        validate_p(t)?;
+    }
+    if decoy.is_empty() {
+        return analytic_fallback(alpha, promoter_len).map(Some);
+    }
+    let mut best: Option<ThresholdChoice> = None;
+    for &t in grid_t {
+        for &k in grid_k {
+            let e = empirical_fpr_sites(decoy, t, k)?;
+            if e <= alpha {
+                let better = match &best {
+                    None => true,
+                    Some(b) => t > b.t || (t == b.t && k < b.k),
+                };
+                if better {
+                    best = Some(ThresholdChoice { t, k, e, fallback: false });
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
 /// Gene-level motif call: among sites with p <= t (inclusive), count
 /// independent sites with the interval rule and require >= k.
 pub fn gene_motif_hit(sites: &[Site], t: f64, k: usize) -> Result<bool> {
@@ -397,6 +434,20 @@ mod tests {
         assert_eq!(clusters[1].members, vec!["TF3"]);
         assert!(!is_nonspecific(10, 100, 0.10)); // P-1: exactly 10% is not flagged
         assert!(is_nonspecific(11, 100, 0.10)); // P-2
+    }
+
+    #[test]
+    fn site_list_threshold_selection_uses_independent_sites() {
+        // G-1-like: two non-overlapping sites pass t=1e-5, overlapping pair counts once.
+        let decoy = vec![
+            vec![site(10, 17, 5e-6), site(18, 25, 1e-5)], // 2 independent
+            vec![site(10, 17, 5e-6), site(15, 22, 1e-5)], // 1 independent
+        ];
+        let choice = select_threshold_sites(&decoy, &[1e-5], &[1, 2], 0.5, 1000)
+            .unwrap()
+            .unwrap();
+        assert_eq!((choice.t, choice.k), (1e-5, 2));
+        assert_eq!(choice.e, 0.5); // 1 of 2 decoys has >= 2 independent sites
     }
 
     #[test]

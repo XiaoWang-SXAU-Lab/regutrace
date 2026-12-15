@@ -510,7 +510,7 @@ fn information_content(matrix: &[[f64; 4]]) -> f64 {
 
 /// Bind a PWM to the scanner for the background in force. Keeping this in one
 /// place is what stops the null model and the score table from diverging.
-fn scanner_for(pwm: &pwm::Pwm, background: &BackgroundModel) -> scan::Scanner {
+pub(crate) fn scanner_for(pwm: &pwm::Pwm, background: &BackgroundModel) -> scan::Scanner {
     match &background.transition {
         Some(transition) => {
             scan::Scanner::new_markov1(pwm, &background.values, transition, SCAN_SCALE)

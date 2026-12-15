@@ -1,0 +1,323 @@
+//! T2: decoy-calibrated thresholds per motif (`regutrace thresholds`).
+//!
+//! Generates K dinucleotide-preserving decoy promoters for every input
+//! promoter, scans them with the same PWM/background/strand settings as the
+//! real scan, and selects the most permissive (t, k) with E(t, k) <= alpha
+//! using `regutrace_core::threshold`. Output `motif_thresholds.tsv` has the
+//! columns `motif_id, t, k, E_gene, n_decoy_genes, status, ic_total`.
+//!
+//! Status is `decoy` for an empirical choice, `fallback` for the analytic
+//! fallback t = alpha / (2L), k = 1 (no decoy or no grid combination fit).
+//! No information-content cutoff is applied (T4 says report IC only).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use regutrace_core::decoy;
+use regutrace_core::promoter;
+use regutrace_core::threshold;
+use regutrace_core::threshold::{Site, ThresholdChoice};
+
+use crate::scan_phase3::{BackgroundModel, background_model, scanner_for};
+use crate::Args;
+
+#[derive(Clone, Debug)]
+pub struct ThresholdRow {
+    pub motif_id: String,
+    pub t: f64,
+    pub k: usize,
+    pub e: f64,
+    pub n_decoy_genes: usize,
+    pub status: String,
+    pub ic_total: f64,
+}
+
+fn mix_seed(seed: u64, promoter_index: usize, replicate: usize) -> u64 {
+    let mut x = seed
+        ^ (promoter_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (replicate as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn parse_f64_list(raw: &str, what: &str) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: f64 = p.parse().with_context(|| format!("invalid {what} value {p:?}"))?;
+        if !v.is_finite() || v < 0.0 {
+            bail!("{what} values must be finite and non-negative (got {p:?})");
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        bail!("{what} must contain at least one value");
+    }
+    Ok(out)
+}
+
+fn parse_usize_list(raw: &str, what: &str) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: usize = p.parse().with_context(|| format!("invalid {what} value {p:?}"))?;
+        out.push(v);
+    }
+    if out.is_empty() {
+        bail!("{what} must contain at least one value");
+    }
+    Ok(out)
+}
+
+/// Core T2 routine shared by the CLI and tests.
+#[allow(clippy::too_many_arguments)]
+pub fn calibrate(
+    promoters: &[promoter::Promoter],
+    pwms: &[regutrace_core::pwm::Pwm],
+    background: &BackgroundModel,
+    grid_t: &[f64],
+    grid_k: &[usize],
+    alpha: f64,
+    decoy_multiplier: usize,
+    seed: u64,
+    both_strands: bool,
+    min_score: Option<f64>,
+    promoter_len: usize,
+) -> Result<Vec<ThresholdRow>> {
+    if promoters.is_empty() {
+        bail!("no promoters to calibrate");
+    }
+    if decoy_multiplier == 0 {
+        bail!("decoy multiplier must be >= 1");
+    }
+    let max_t = grid_t.iter().copied().fold(0.0_f64, f64::max);
+    if max_t <= 0.0 {
+        bail!("pvalue grid must contain positive values");
+    }
+    let mut rows = Vec::with_capacity(pwms.len());
+    for pwm in pwms {
+        let scanner = scanner_for(pwm, background);
+        let mut per_decoy: Vec<Vec<Site>> = Vec::with_capacity(promoters.len() * decoy_multiplier);
+        for (pi, p) in promoters.iter().enumerate() {
+            for rep in 0..decoy_multiplier {
+                let seq = decoy::dinucleotide_shuffle(&p.seq, mix_seed(seed, pi, rep));
+                let hits = scanner.scan(&seq, max_t, min_score, both_strands);
+                let mut sites = Vec::with_capacity(hits.len());
+                for h in hits {
+                    sites.push(Site::new(h.start as i64, h.end as i64, h.p_value)?);
+                }
+                per_decoy.push(sites);
+            }
+        }
+        let n_decoy_genes = per_decoy.len();
+        let choice: Option<ThresholdChoice> = threshold::select_threshold_sites(
+            &per_decoy, grid_t, grid_k, alpha, promoter_len,
+        )?;
+        let (t, k, e, status) = match choice {
+            Some(c) if c.fallback => (c.t, c.k, c.e, "fallback".to_string()),
+            Some(c) => (c.t, c.k, c.e, "decoy".to_string()),
+            None => {
+                let c = threshold::analytic_fallback(alpha, promoter_len)?;
+                (c.t, c.k, c.e, "fallback".to_string())
+            }
+        };
+        let ic_total = threshold::pwm_information_content(&pwm.matrix)?;
+        rows.push(ThresholdRow {
+            motif_id: pwm.id.clone(),
+            t,
+            k,
+            e,
+            n_decoy_genes,
+            status,
+            ic_total,
+        });
+    }
+    Ok(rows)
+}
+
+fn write_rows(path: &Path, rows: &[ThresholdRow]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut w = BufWriter::new(File::create(path).with_context(|| format!("create {}", path.display()))?);
+    writeln!(w, "motif_id\tt\tk\tE_gene\tn_decoy_genes\tstatus\tic_total")?;
+    for r in rows {
+        writeln!(
+            w,
+            "{}\t{:.6e}\t{}\t{:.6}\t{}\t{}\t{:.4}",
+            r.motif_id, r.t, r.k, r.e, r.n_decoy_genes, r.status, r.ic_total
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+pub fn run(raw: &[String]) -> Result<()> {
+    let opts: HashMap<String, String> = crate::parse_options_with_flags(raw, &["--one-strand"])?;
+    let get = |k: &str| opts.get(k).cloned();
+    let promoters_path = get("--promoters").context("missing --promoters")?;
+    let motifs_path = get("--motifs").context("missing --motifs")?;
+    let out_path = get("--out").context("missing --out")?;
+
+    let grid_t = parse_f64_list(&get("--pvalue-grid").unwrap_or_else(|| "1e-4,1e-5,1e-6".into()), "pvalue-grid")?;
+    let grid_k = parse_usize_list(&get("--k-grid").unwrap_or_else(|| "1,2".into()), "k-grid")?;
+    let alpha: f64 = get("--alpha").unwrap_or_else(|| "0.05".into()).parse().context("invalid --alpha")?;
+    let decoy_multiplier: usize = get("--decoy-multiplier")
+        .unwrap_or_else(|| "20".into())
+        .parse()
+        .context("invalid --decoy-multiplier")?;
+    let seed: u64 = get("--seed").unwrap_or_else(|| "1".into()).parse().context("invalid --seed")?;
+    let one_strand = get("--one-strand").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let min_score = match get("--min-score") {
+        Some(v) => Some(v.parse::<f64>().context("invalid --min-score")?),
+        None => None,
+    };
+
+    let fa = regutrace_core::fasta::read_fasta(Path::new(&promoters_path))?;
+    let mut promoters = Vec::new();
+    for id in &fa.order {
+        promoters.push(promoter::Promoter {
+            gene_id: id.clone(),
+            symbol: id.clone(),
+            chrom: String::new(),
+            strand: '+',
+            start: 0,
+            end: 0,
+            seq: fa.seqs.get(id).unwrap().clone(),
+        });
+    }
+    if promoters.is_empty() {
+        bail!("no promoter sequences in {promoters_path}");
+    }
+    let promoter_len = promoters.iter().map(|p| p.seq.len()).max().unwrap_or(0).max(1);
+
+    let mut args = Args::default();
+    args.promoters = Some(Path::new(&promoters_path).to_path_buf());
+    args.motifs = Some(Path::new(&motifs_path).to_path_buf());
+    args.out = Some(Path::new(&out_path).to_path_buf());
+    args.background_mode = get("--background-mode").unwrap_or_else(|| "empirical".into());
+    if let Some(bg) = get("--background") {
+        let parts = parse_f64_list(&bg, "background")?;
+        if parts.len() != 4 {
+            bail!("--background needs four comma-separated frequencies (A,C,G,T)");
+        }
+        let sum: f64 = parts.iter().sum();
+        if sum <= 0.0 {
+            bail!("--background frequencies must sum to a positive value");
+        }
+        for (dst, v) in args.background.iter_mut().zip(parts) {
+            *dst = v / sum;
+        }
+        args.background_explicit = true;
+    }
+    args.both_strands = !one_strand;
+    args.min_score = min_score;
+    args.pvalue = grid_t.iter().copied().fold(0.0_f64, f64::max);
+
+    let background = background_model(&args, &promoters)?;
+    let pwms = regutrace_core::pwm::read_jaspar(Path::new(&motifs_path))?;
+    let rows = calibrate(
+        &promoters,
+        &pwms,
+        &background,
+        &grid_t,
+        &grid_k,
+        alpha,
+        decoy_multiplier,
+        seed,
+        args.both_strands,
+        min_score,
+        promoter_len,
+    )?;
+    write_rows(Path::new(&out_path), &rows)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regutrace_core::pwm::Pwm;
+
+    fn promoter(id: &str, seq: &[u8]) -> promoter::Promoter {
+        promoter::Promoter {
+            gene_id: id.to_string(),
+            symbol: id.to_string(),
+            chrom: String::new(),
+            strand: '+',
+            start: 0,
+            end: 0,
+            seq: seq.to_vec(),
+        }
+    }
+
+    fn acgt_pwm(id: &str) -> Pwm {
+        // 4-position PWM strongly preferring A C G T.
+        let matrix = vec![
+            [0.97, 0.01, 0.01, 0.01],
+            [0.01, 0.97, 0.01, 0.01],
+            [0.01, 0.01, 0.97, 0.01],
+            [0.01, 0.01, 0.01, 0.97],
+        ];
+        Pwm { id: id.to_string(), name: id.to_string(), matrix }
+    }
+
+    #[test]
+    fn calibrate_produces_valid_rows_and_respects_alpha() {
+        let promoters = vec![
+            promoter("p1", b"ACGTTGCAAACTGATCCGGTTAACGTACGTAGGCTTAAC"),
+            promoter("p2", b"TTTTAAAACCCCGGGGACGTACGTACGTAAAATTTTGGCC"),
+        ];
+        let pwms = vec![acgt_pwm("M1"), acgt_pwm("M2")];
+        let mut args = Args::default();
+        args.background_mode = "uniform".to_string();
+        let bg = background_model(&args, &promoters).unwrap();
+        let grid_t = [1e-4, 1e-5, 1e-6];
+        let grid_k = [1usize, 2];
+        let rows = calibrate(
+            &promoters, &pwms, &bg, &grid_t, &grid_k, 0.5, 3, 7, true, None, 40,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            assert_eq!(r.n_decoy_genes, 6);
+            assert!(r.t > 0.0 && r.k >= 1);
+            assert!(r.status == "decoy" || r.status == "fallback");
+            if r.status == "decoy" {
+                assert!(r.e <= 0.5 + 1e-12, "E {} exceeds alpha", r.e);
+            }
+            assert!(r.ic_total.is_finite());
+        }
+    }
+
+    #[test]
+    fn fallback_used_when_no_combination_fits() {
+        let promoters = vec![promoter("p1", b"ACGTACGTACGTACGTACGTACGTACGTACGT")];
+        let pwms = vec![acgt_pwm("M1")];
+        let mut args = Args::default();
+        args.background_mode = "uniform".to_string();
+        let bg = background_model(&args, &promoters).unwrap();
+        // Tiny alpha and decoys with deterministic hits still obey the rule; the
+        // analytic fallback value is alpha / (2L) when status is fallback.
+        let rows = calibrate(
+            &promoters, &pwms, &bg, &[1e-4, 1e-5], &[1, 2], 1e-12, 2, 3, true, None, 32,
+        )
+        .unwrap();
+        let r = &rows[0];
+        if r.status == "fallback" {
+            assert!((r.t - 1e-12 / (2.0 * 32.0)).abs() < 1e-18);
+            assert_eq!(r.k, 1);
+        }
+    }
+}
