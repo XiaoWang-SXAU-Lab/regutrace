@@ -168,6 +168,19 @@ pub struct Scanner {
 }
 
 impl Scanner {
+    /// False only when no sequence can produce a hit at `p_threshold`, i.e. the
+    /// best attainable score already has a null tail above the threshold.
+    pub fn can_reach(&self, p_threshold: f64) -> bool {
+        let (sorted, rem_max) = match &self.kind {
+            ScanKind::ZeroOrder { null, .. } => (&null.sorted, &null.rem_max),
+            ScanKind::Markov1 { null, .. } => (&null.sorted, &null.rem_max),
+        };
+        match rem_max.first() {
+            Some(&best) => min_observed(sorted, p_threshold) <= best,
+            None => false,
+        }
+    }
+
     pub fn new(pwm: &Pwm, background: &[f64; 4], scale: f64) -> Self {
         Self {
             kind: ScanKind::ZeroOrder {

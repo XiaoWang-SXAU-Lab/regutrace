@@ -105,32 +105,45 @@ pub fn calibrate(
     if max_t <= 0.0 {
         bail!("pvalue grid must contain positive values");
     }
+    let n_decoys = promoters.len() * decoy_multiplier;
+    let decoys: Vec<Vec<u8>> = (0..n_decoys)
+        .into_par_iter()
+        .map(|idx| {
+            let (pi, rep) = (idx / decoy_multiplier, idx % decoy_multiplier);
+            decoy::dinucleotide_shuffle(&promoters[pi].seq, mix_seed(seed, pi, rep))
+        })
+        .collect();
+    let min_k = grid_k.iter().copied().min().unwrap_or(1);
     pwms.par_iter()
         .map(|pwm| {
             let scanner = scanner_for(pwm, background);
-            let mut per_decoy: Vec<Vec<Site>> = Vec::with_capacity(promoters.len() * decoy_multiplier);
-            for (pi, p) in promoters.iter().enumerate() {
-                for rep in 0..decoy_multiplier {
-                    let seq = decoy::dinucleotide_shuffle(&p.seq, mix_seed(seed, pi, rep));
-                    let hits = scanner.scan(&seq, max_t, min_score, both_strands);
+            let (t, k, e, status, n_decoy_genes) = if !scanner.can_reach(max_t) {
+                // No decoy can produce a hit, so the empirical search picks the
+                // largest t and smallest k with E = 0 without scanning.
+                (max_t, min_k, 0.0, "decoy".to_string(), n_decoys)
+            } else {
+                let mut per_decoy: Vec<Vec<Site>> = Vec::with_capacity(n_decoys);
+                for seq in &decoys {
+                    let hits = scanner.scan(seq, max_t, min_score, both_strands);
                     let mut sites = Vec::with_capacity(hits.len());
                     for h in hits {
                         sites.push(Site::new(h.start as i64, h.end as i64, h.p_value)?);
                     }
                     per_decoy.push(sites);
                 }
-            }
-            let n_decoy_genes = per_decoy.len();
-            let choice: Option<ThresholdChoice> = threshold::select_threshold_sites(
-                &per_decoy, grid_t, grid_k, alpha, promoter_len,
-            )?;
-            let (t, k, e, status) = match choice {
-                Some(c) if c.fallback => (c.t, c.k, c.e, "fallback".to_string()),
-                Some(c) => (c.t, c.k, c.e, "decoy".to_string()),
-                None => {
-                    let c = threshold::analytic_fallback(alpha, promoter_len)?;
-                    (c.t, c.k, c.e, "fallback".to_string())
-                }
+                let n_decoy_genes = per_decoy.len();
+                let choice: Option<ThresholdChoice> = threshold::select_threshold_sites(
+                    &per_decoy, grid_t, grid_k, alpha, promoter_len,
+                )?;
+                let (t, k, e, status) = match choice {
+                    Some(c) if c.fallback => (c.t, c.k, c.e, "fallback".to_string()),
+                    Some(c) => (c.t, c.k, c.e, "decoy".to_string()),
+                    None => {
+                        let c = threshold::analytic_fallback(alpha, promoter_len)?;
+                        (c.t, c.k, c.e, "fallback".to_string())
+                    }
+                };
+                (t, k, e, status, n_decoy_genes)
             };
             let ic_total = threshold::pwm_information_content(&pwm.matrix)?;
             Ok(ThresholdRow {
