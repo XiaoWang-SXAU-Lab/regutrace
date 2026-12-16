@@ -160,7 +160,10 @@ def load_orthologs(validation_dir, blast_name):
             if len(parts) >= 2:
                 aliases[parts[0]] = parts[1]
     hits = collections.defaultdict(list)
-    with open(validation_dir / blast_name, encoding="utf-8") as fh:
+    blast_path = Path(blast_name)
+    if not blast_path.is_absolute():
+        blast_path = validation_dir / blast_path
+    with open(blast_path, encoding="utf-8") as fh:
         for line in fh:
             q, s, pid, ln, qc, bs, ev = line.rstrip("\n").split("\t")
             hits[q.split(".")[0]].append((float(bs), float(pid), float(qc), s))
@@ -423,10 +426,75 @@ def main():
             (reason_best == "pass") == item["hits"]["best@0.8:alpha005"])
         validation["accepted_details"].append(item)
 
-    # Additional candidate table is not experimental validation.
+    # Additional candidate table is NOT experimental validation, but its T7
+    # recall is reported separately as the extended ATRM keyword-candidate layer.
     v1_path = val_dir / "VALIDATION-SET-ATH-v1-ATRM-keyword-candidates.tsv"
-    validation["v1_keyword_candidate_rows"] = (
-        sum(1 for _ in read_tsv(v1_path)) if v1_path.exists() else 0)
+    v1_rows = list(read_tsv(v1_path)) if v1_path.exists() else []
+    validation["v1_keyword_candidate_rows"] = len(v1_rows)
+    # v1 keyword candidates use their own BLASTP results against Darmor peptides
+    # (ath_vs_darmor.tsv covers the accepted/literature validation rows).
+    mac_t7_val = root / "runs/macos-arm64/regutrace-t7-2026-12-16/validation"
+    candidate_orth = orth
+    if (mac_t7_val / "atrm_candidates_vs_darmor.tsv").exists():
+        candidate_orth = load_orthologs(mac_t7_val, "atrm_candidates_vs_darmor.tsv")
+    candidate = {
+        "total_rows": len(v1_rows),
+        "rows_with_projected_homolog": 0,
+        "recall": {},
+        "reason_counts": {},
+    }
+    for key, pairs in pair_sets.items():
+        found = 0
+        evaluable = 0
+        for r in v1_rows:
+            tg, gg = (candidate_orth.get(r["tf_agi"], set()),
+                      candidate_orth.get(r["target_agi"], set()))
+            if not tg or not gg:
+                continue
+            evaluable += 1
+            if any((t, g) in pairs for t in tg for g in gg):
+                found += 1
+        candidate["recall"][key] = {
+            "found": found, "evaluable": evaluable, "total_rows": len(v1_rows)}
+    candidate["rows_with_projected_homolog"] = candidate["recall"].get(
+        "best@0.8:alpha005", {}).get("evaluable", 0)
+    candidate["fixed_policy_k1_alpha005"] = {}
+    for policy_name, selected_map in (("best@0.8", selected_best), ("test", selected_test)):
+        found = 0
+        evaluable = 0
+        for r in v1_rows:
+            tg, gg = (candidate_orth.get(r["tf_agi"], set()),
+                      candidate_orth.get(r["target_agi"], set()))
+            if not tg or not gg:
+                continue
+            evaluable += 1
+            hit = False
+            for tf in tg:
+                for motif in selected_map.get(tf, set()):
+                    t = thresholds_map["alpha005"][motif][0]
+                    for gene in gg:
+                        if independent_count(raw_sites.get((motif, gene), []), t) >= 1:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    break
+            if hit:
+                found += 1
+        candidate["fixed_policy_k1_alpha005"][policy_name] = {
+            "found": found, "evaluable": evaluable}
+    for policy_name, selected_map in (("best@0.8", selected_best), ("test", selected_test)):
+        for tag in ("alpha005", "alpha001"):
+            key = f"{policy_name}:{tag}"
+            counts = collections.Counter()
+            for r in v1_rows:
+                reason, _ = classify_case(
+                    r, candidate_orth, selected_map, thresholds_map[tag],
+                    raw_sites, unreachable)
+                counts[reason] += 1
+            candidate["reason_counts"][key] = dict(counts)
+    validation["atrm_keyword_candidates"] = candidate
 
     null = null_control_summary(null_run, {
         "alpha005": win_t7 / "motif_thresholds_alpha005.tsv",

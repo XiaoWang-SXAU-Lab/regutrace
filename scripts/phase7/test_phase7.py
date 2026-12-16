@@ -2,6 +2,7 @@
 """Small unit tests for Phase 7 audit helpers and null-shuffle support."""
 import collections
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -25,6 +26,28 @@ class Phase7Tests(unittest.TestCase):
         self.assertEqual(s["median"], 2.0)
         self.assertEqual(s["max"], 4.0)
         self.assertEqual(s["zero_count"], 1)
+
+    def test_load_orthologs_with_explicit_candidate_blast_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            val = base / "val"
+            other = base / "other"
+            val.mkdir()
+            other.mkdir()
+            (val / "alias2gene.tsv").write_text(
+                "P1\tG1\nP2\tG2\nP3\tG3\n", encoding="utf-8")
+            # Accepted-table BLAST has only AT1; candidate-table BLAST has AT1 and AT2.
+            (val / "ath_vs_darmor.tsv").write_text(
+                "AT1\tP1\t80\t300\t90\t300\t1e-20\n", encoding="utf-8")
+            blast = other / "atrm_candidates_vs_darmor.tsv"
+            blast.write_text(
+                "AT1\tP1\t80\t300\t90\t300\t1e-20\n"
+                "AT2\tP2\t70\t300\t90\t300\t1e-10\n", encoding="utf-8")
+            accepted = t7.load_orthologs(val, "ath_vs_darmor.tsv")
+            candidates = t7.load_orthologs(val, str(blast))
+            self.assertEqual(accepted["AT1"], {"G1"})
+            self.assertNotIn("AT2", accepted)
+            self.assertEqual(candidates["AT2"], {"G2"})
 
     def test_dinuc_shuffle_preserves_counts_for_short_and_truncated(self):
         seq = "AACA"
