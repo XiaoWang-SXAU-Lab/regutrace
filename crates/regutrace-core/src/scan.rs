@@ -24,6 +24,9 @@ struct PwmNull {
     /// Quantized per-position scores used to build `sorted`. Observed scores
     /// must be summed from this same table so the p-value tail is consistent.
     rows: Vec<[i32; 4]>,
+    /// `rem_max[k]` = sum over positions j >= k of the largest quantized score
+    /// at j. An upper bound on the score still to come, used for exact pruning.
+    rem_max: Vec<i32>,
 }
 
 /// Dinucleotide null: the probability of a base depends on its predecessor, so
@@ -38,6 +41,34 @@ struct Markov1Null {
     /// `rows[position][previous_base][base]`, quantized. The first position
     /// already encodes the stationary prior, so no separate copy is kept.
     rows: Vec<[[i32; 4]; 4]>,
+    /// As `PwmNull::rem_max`, maximised over the previous base as well.
+    rem_max: Vec<i32>,
+}
+
+/// Smallest integer observed score with `pvalue(observed) <= p_threshold`.
+/// `pvalue` is a non-increasing step function of the observed score, so the
+/// set of qualifying scores is an upward-closed interval starting here. Scores
+/// below this cannot produce a hit, which makes early pruning exact.
+fn min_observed(sorted: &[(i32, f64)], p_threshold: f64) -> i32 {
+    if sorted.is_empty() {
+        return if 1.0 <= p_threshold { i32::MIN } else { i32::MAX };
+    }
+    for (i, &(_, p)) in sorted.iter().enumerate() {
+        if p.clamp(0.0, 1.0) <= p_threshold {
+            return if i == 0 { i32::MIN } else { sorted[i - 1].0 + 1 };
+        }
+    }
+    sorted[sorted.len() - 1].0 + 1
+}
+
+fn remaining_max(per_position_max: &[i32]) -> Vec<i32> {
+    let mut rem = vec![0_i32; per_position_max.len()];
+    let mut acc = 0_i32;
+    for k in (0..per_position_max.len()).rev() {
+        acc += per_position_max[k];
+        rem[k] = acc;
+    }
+    rem
 }
 
 impl Markov1Null {
@@ -108,7 +139,12 @@ fn build_markov1_null(
         tail += sorted[i].1;
         sorted[i].1 = tail;
     }
-    Markov1Null { sorted, rows }
+    let per_pos: Vec<i32> = rows
+        .iter()
+        .map(|r| r.iter().flat_map(|row| row.iter()).copied().max().unwrap())
+        .collect();
+    let rem_max = remaining_max(&per_pos);
+    Markov1Null { sorted, rows, rem_max }
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +266,7 @@ fn scan_one_strand_markov1(
     if seq.len() < l {
         return Vec::new();
     }
+    let min_q = min_observed(&null.sorted, p_threshold);
     let mut out = Vec::new();
     for offset in 0..=seq.len() - l {
         let mut score = 0.0;
@@ -237,6 +274,10 @@ fn scan_one_strand_markov1(
         let mut valid = true;
         let mut prev: Option<usize> = None;
         for (k, table) in log_odds.iter().enumerate() {
+            if qscore + null.rem_max[k] < min_q {
+                valid = false;
+                break;
+            }
             let Some(b) = base_index(seq[offset + k]) else {
                 valid = false;
                 break;
@@ -350,7 +391,9 @@ fn build_null(pwm: &Pwm, background: &[f64; 4], scale: f64) -> PwmNull {
         tail += sorted[i].1;
         sorted[i].1 = tail;
     }
-    PwmNull { sorted, rows }
+    let per_pos: Vec<i32> = rows.iter().map(|r| *r.iter().max().unwrap()).collect();
+    let rem_max = remaining_max(&per_pos);
+    PwmNull { sorted, rows, rem_max }
 }
 
 impl PwmNull {
@@ -380,12 +423,17 @@ fn scan_one_strand(
     if seq.len() < l {
         return Vec::new();
     }
+    let min_q = min_observed(&null.sorted, p_threshold);
     let mut out = Vec::new();
     for offset in 0..=seq.len() - l {
         let mut score = 0.0;
         let mut qscore = 0_i32;
         let mut valid = true;
         for (k, row) in log_odds.iter().enumerate() {
+            if qscore + null.rem_max[k] < min_q {
+                valid = false;
+                break;
+            }
             let Some(b) = base_index(seq[offset + k]) else {
                 valid = false;
                 break;
