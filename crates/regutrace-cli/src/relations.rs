@@ -113,6 +113,75 @@ fn option_flag(opts: &HashMap<String, String>, key: &str) -> bool {
     })
 }
 
+/// Locate the `tf_motif_policy_config` row that belongs to a background DB.
+///
+/// `meta.policy` is the human label (`best@0.8` in the current runs) while the
+/// config table's `policy` column stores the short family (`best`); the
+/// versioned label lives in `policy_version`. The original lookup
+/// (`WHERE policy = meta.policy`) therefore matched no row and silently wrote
+/// `manifest.pack.policy_config = null`. Match on the exact `policy_version`
+/// first, then on the exact / short policy, and report which key matched.
+/// Returns `(row JSON, "matched_by=matched_value")`.
+fn load_policy_config(
+    conn: &Connection,
+    policy: &str,
+    policy_version: &str,
+) -> Result<Option<(serde_json::Value, String)>> {
+    if !table_exists(conn, "tf_motif_policy_config")? {
+        return Ok(None);
+    }
+    let short = |s: &str| s.trim().split('@').next().unwrap_or("").trim().to_string();
+    let p = policy.trim().to_string();
+    let pv = policy_version.trim().to_string();
+    let p_short = short(&p);
+    let pv_short = short(&pv);
+    let mut candidates: Vec<(&'static str, String)> = Vec::new();
+    if !pv.is_empty() {
+        candidates.push(("policy_version", pv.clone()));
+    }
+    if !p.is_empty() {
+        candidates.push(("policy", p.clone()));
+        if !p_short.is_empty() && p_short != p {
+            candidates.push(("policy_prefix", p_short.clone()));
+        }
+    }
+    if !pv_short.is_empty() && pv_short != p && pv_short != p_short {
+        candidates.push(("policy_prefix_from_version", pv_short));
+    }
+    for (matched_by, value) in candidates {
+        // The column name is one of two static strings chosen by `matched_by`,
+        // never user input; the value is bound as a parameter.
+        let column = if matched_by == "policy_version" {
+            "policy_version"
+        } else {
+            "policy"
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT policy, policy_version, parameters_json, source_file, source_sha256,
+                    coordinate_source, coordinate_sha256, row_count
+             FROM tf_motif_policy_config WHERE {column} = ?1 LIMIT 1"
+        ))?;
+        let mut rows = stmt.query([value.as_str()])?;
+        if let Some(row) = rows.next()? {
+            let parameters: String = row.get(2)?;
+            let config = serde_json::json!({
+                "policy": row.get::<_, String>(0)?,
+                "policy_version": row.get::<_, String>(1)?,
+                "parameters": serde_json::from_str::<serde_json::Value>(&parameters).unwrap_or(serde_json::Value::Null),
+                "source_file": row.get::<_, String>(3)?,
+                "source_sha256": row.get::<_, String>(4)?,
+                "coordinate_source": row.get::<_, String>(5)?,
+                "coordinate_sha256": row.get::<_, String>(6)?,
+                "row_count": row.get::<_, i64>(7)?,
+                "matched_by": matched_by,
+                "matched_value": value,
+            });
+            return Ok(Some((config, format!("{matched_by}={value}"))));
+        }
+    }
+    Ok(None)
+}
+
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -1145,7 +1214,12 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
         {
             let mut rows = target_stmt.query([&cls.tf_id])?;
             let mut current_target = String::new();
+            // pairs.n_sites is the SUM of independent sites over all
+            // supporting motifs; the relation row's `n_sites` is the strongest
+            // motif's count. Track the joined sum separately so a valid
+            // multi-motif TF does not raise a false consistency warning.
             let mut pair_n_sites = 0i64;
+            let mut joined_n_sites_sum = 0i64;
             let mut pair_n_motifs = 0i64;
             let mut pair_best_p = f64::INFINITY;
             let mut pair_best_score = f64::NEG_INFINITY;
@@ -1168,7 +1242,7 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
                         if prev.n_supporting_motifs != pair_n_motifs
                             || (prev.best_p - pair_best_p).abs() > 1e-30
                             || (prev.best_score - pair_best_score).abs() > 1e-9
-                            || pair_n_sites != prev.n_sites
+                            || pair_n_sites != joined_n_sites_sum
                         {
                             pair_consistency_mismatches += 1;
                         }
@@ -1180,6 +1254,7 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
                     }
                     current_target = target_id.clone();
                     pair_n_sites = p_n_sites;
+                    joined_n_sites_sum = mt_n_sites;
                     pair_n_motifs = n_motifs;
                     pair_best_p = p_best_p;
                     pair_best_score = p_best_score;
@@ -1250,6 +1325,7 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
                 } else if let Some(last) = rels.last_mut() {
                     last.n_supporting_motifs += 1;
                     last.best_score = last.best_score.max(mt_best_score);
+                    joined_n_sites_sum += mt_n_sites;
                 }
             }
             // finalize the last target's consistency values
@@ -1257,7 +1333,7 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
                 if last.n_supporting_motifs != pair_n_motifs
                     || (last.best_p - pair_best_p).abs() > 1e-30
                     || (last.best_score - pair_best_score).abs() > 1e-9
-                    || pair_n_sites != last.n_sites
+                    || pair_n_sites != joined_n_sites_sum
                 {
                     pair_consistency_mismatches += 1;
                 }
@@ -1452,27 +1528,26 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
     });
     let excluded_json = serde_json::to_value(&excluded_all)?;
 
-    let policy_config = if table_exists(&src, "tf_motif_policy_config")? {
-        let mut stmt = src.prepare(
-            "SELECT parameters_json, source_file, source_sha256, coordinate_source, coordinate_sha256, row_count
-             FROM tf_motif_policy_config WHERE policy=?1",
-        )?;
-        let mut rows = stmt.query([meta_policy.as_str()])?;
-        if let Some(row) = rows.next()? {
-            serde_json::json!({
-                "parameters": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0)?).unwrap_or(serde_json::Value::Null),
-                "source_file": row.get::<_, String>(1)?,
-                "source_sha256": row.get::<_, String>(2)?,
-                "coordinate_source": row.get::<_, String>(3)?,
-                "coordinate_sha256": row.get::<_, String>(4)?,
-                "row_count": row.get::<_, i64>(5)?,
-            })
-        } else {
-            serde_json::Value::Null
-        }
-    } else {
-        serde_json::Value::Null
+    let has_policy_config_table = table_exists(&src, "tf_motif_policy_config")?;
+    let (policy_config, policy_config_match) = match load_policy_config(
+        &src,
+        &meta_policy,
+        &meta_policy_version,
+    )? {
+        Some((value, matched)) => (value, Some(matched)),
+        None => (serde_json::Value::Null, None),
     };
+    if policy_config.is_null() {
+        if has_policy_config_table {
+            warnings.push(format!(
+                "tf_motif_policy_config has no row matching meta.policy={meta_policy:?} / meta.policy_version={meta_policy_version:?}; manifest.pack.policy_config is null"
+            ));
+        } else {
+            warnings.push(
+                "source DB has no tf_motif_policy_config table; manifest.pack.policy_config is null".to_string(),
+            );
+        }
+    }
     let scan_motif_library = if table_exists(&src, "scan_config")? {
         let mut stmt = src.prepare("SELECT value FROM scan_config WHERE key='motif_library'")?;
         let mut rows = stmt.query([])?;
@@ -1608,6 +1683,7 @@ fn build(req: &BuildRequest, tmp: &TmpPaths) -> Result<Built> {
             "policy": meta_policy,
             "policy_version": meta_policy_version,
             "policy_config": policy_config,
+            "policy_config_match": policy_config_match,
             "motif_library": motif_library,
             "motif_library_file": meta_inputs.get("motifs").and_then(|v| v.get("file")).cloned().unwrap_or(serde_json::Value::Null),
             "motif_library_sha256": meta_inputs.get("motifs").and_then(|v| v.get("sha256")).cloned().unwrap_or(serde_json::Value::Null),
@@ -2095,36 +2171,116 @@ pub(crate) fn validate_relations_db(conn: &Connection) -> Result<String> {
             bail!("tf_catalogue has unknown excluded_reason {reason:?}");
         }
     }
+    let counts_json: Option<serde_json::Value> = match read_meta(conn, "counts")? {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).ok(),
+        None => None,
+    };
+    // The audit (`--full`) layer is optional. When it is emitted, validate its
+    // shape and membership too; a DB whose meta says `full.emitted=true` must
+    // not silently carry a missing or inconsistent full table.
+    let full_emitted = counts_json
+        .as_ref()
+        .and_then(|counts| counts.pointer("/full/emitted").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let full_exists = table_exists(conn, "tf_target_relations_full")?;
+    if full_emitted && !full_exists {
+        bail!("meta.counts.full.emitted is true but tf_target_relations_full table is missing");
+    }
+    if !full_emitted && full_exists {
+        bail!("tf_target_relations_full exists but meta.counts.full.emitted is not true");
+    }
+    if full_exists {
+        let cols = required_columns(conn, "tf_target_relations_full")?;
+        let missing: Vec<&str> = RELATIONS_COLUMNS.iter().copied().filter(|c| !cols.iter().any(|x| x == c)).collect();
+        if !missing.is_empty() {
+            bail!("table tf_target_relations_full is missing columns: {}", missing.join(", "));
+        }
+        check_relations_types(conn, "tf_target_relations_full")?;
+        let full_tfs = scalar_count(conn, "SELECT COUNT(DISTINCT tf_id) FROM tf_target_relations_full")?;
+        let cat_full: i64 = scalar_count(conn, "SELECT COUNT(*) FROM tf_catalogue WHERE in_full=1")?;
+        if full_tfs != cat_full {
+            bail!("tf_target_relations_full TF count {full_tfs} != tf_catalogue in_full count {cat_full}");
+        }
+        let bad_rows: i64 = scalar_count(
+            conn,
+            "SELECT COUNT(*) FROM tf_target_relations_full WHERE
+                truncated <> 0 OR target_rank < 1 OR n_targets_before_cap < target_rank OR
+                is_representative NOT IN (0, 1) OR broad NOT IN (0, 1)",
+        )?;
+        if bad_rows != 0 {
+            bail!("tf_target_relations_full has {bad_rows} row(s) with invalid audit-layer flags/ranks");
+        }
+        let mut stmt = conn.prepare(
+            "SELECT tf_id, COUNT(*), MIN(target_rank), MAX(target_rank), MIN(n_targets_before_cap), MAX(n_targets_before_cap)
+             FROM tf_target_relations_full GROUP BY tf_id",
+        )?;
+        let mut groups = stmt.query([])?;
+        while let Some(row) = groups.next()? {
+            let tf: String = row.get(0)?;
+            let n: i64 = row.get(1)?;
+            let min_rank: i64 = row.get(2)?;
+            let max_rank: i64 = row.get(3)?;
+            let min_before: i64 = row.get(4)?;
+            let max_before: i64 = row.get(5)?;
+            if min_rank != 1 || max_rank != n || min_before != n || max_before != n {
+                bail!(
+                    "tf_target_relations_full TF {tf} has inconsistent ranks/pre-cap counts (rows={n}, ranks={min_rank}..={max_rank}, before_cap={min_before}..={max_before})"
+                );
+            }
+        }
+        let leaked: i64 = scalar_count(
+            conn,
+            "SELECT COUNT(*) FROM tf_target_relations_full f WHERE NOT EXISTS (
+                SELECT 1 FROM tf_catalogue c WHERE c.tf_id=f.tf_id AND c.in_full=1)",
+        )?;
+        if leaked != 0 {
+            bail!("{leaked} full-layer TF(s) are not marked in_full in tf_catalogue");
+        }
+        let missing_full: i64 = scalar_count(
+            conn,
+            "SELECT COUNT(*) FROM tf_catalogue c WHERE c.in_full=1 AND NOT EXISTS (
+                SELECT 1 FROM tf_target_relations_full f WHERE f.tf_id=c.tf_id)",
+        )?;
+        if missing_full != 0 {
+            bail!("{missing_full} catalogue TF(s) are marked in_full but have no full-layer rows");
+        }
+    }
     // If meta.counts is present it must agree with the tables.
-    if let Some(raw) = read_meta(conn, "counts")? {
-        if let Ok(counts) = serde_json::from_str::<serde_json::Value>(&raw) {
-            let expect = |path: &[&str]| -> Option<u64> {
-                let mut v = &counts;
-                for key in path {
-                    v = v.get(*key)?;
-                }
-                v.as_u64()
-            };
-            for (label, actual, path) in [
-                ("default.tf_count", default_tfs as u64, ["default", "tf_count"]),
-                ("default.pair_count", default_pairs as u64, ["default", "pair_count"]),
-                ("extended.tf_count", ext_tfs as u64, ["extended", "tf_count"]),
-                ("extended.pair_count", ext_pairs as u64, ["extended", "pair_count"]),
-                ("catalogue.tf_count", cat_count as u64, ["catalogue", "tf_count"]),
-            ] {
-                if let Some(expected) = expect(&path) {
-                    if expected != actual {
-                        bail!("meta.counts.{label}={expected} disagrees with actual {actual}");
-                    }
+    if let Some(counts) = &counts_json {
+        let expect = |path: &[&str]| -> Option<u64> {
+            let mut v = counts;
+            for key in path {
+                v = v.get(*key)?;
+            }
+            v.as_u64()
+        };
+        for (label, actual, path) in [
+            ("default.tf_count", default_tfs as u64, ["default", "tf_count"]),
+            ("default.pair_count", default_pairs as u64, ["default", "pair_count"]),
+            ("extended.tf_count", ext_tfs as u64, ["extended", "tf_count"]),
+            ("extended.pair_count", ext_pairs as u64, ["extended", "pair_count"]),
+            ("catalogue.tf_count", cat_count as u64, ["catalogue", "tf_count"]),
+            ("catalogue.in_default", cat_default as u64, ["catalogue", "in_default"]),
+            ("catalogue.in_extended", cat_ext as u64, ["catalogue", "in_extended"]),
+            ("catalogue.in_full", scalar_count(conn, "SELECT COUNT(*) FROM tf_catalogue WHERE in_full=1")? as u64, ["catalogue", "in_full"]),
+        ] {
+            if let Some(expected) = expect(&path) {
+                if expected != actual {
+                    bail!("meta.counts.{label}={expected} disagrees with actual {actual}");
                 }
             }
-            let full_emitted = counts.pointer("/full/emitted").and_then(|v| v.as_bool());
-            if let Some(true) = full_emitted {
-                let full_pairs = table_count(conn, "tf_target_relations_full")?;
-                if let Some(expected) = expect(&["full", "pair_count"]) {
-                    if expected != full_pairs as u64 {
-                        bail!("meta.counts.full.pair_count={expected} disagrees with tf_target_relations_full rows {full_pairs}");
-                    }
+        }
+        if full_emitted {
+            let full_pairs = table_count(conn, "tf_target_relations_full")?;
+            let full_tfs = scalar_count(conn, "SELECT COUNT(DISTINCT tf_id) FROM tf_target_relations_full")?;
+            if let Some(expected) = expect(&["full", "pair_count"]) {
+                if expected != full_pairs as u64 {
+                    bail!("meta.counts.full.pair_count={expected} disagrees with tf_target_relations_full rows {full_pairs}");
+                }
+            }
+            if let Some(expected) = expect(&["full", "tf_count"]) {
+                if expected != full_tfs as u64 {
+                    bail!("meta.counts.full.tf_count={expected} disagrees with tf_target_relations_full TFs {full_tfs}");
                 }
             }
         }
@@ -2187,13 +2343,22 @@ mod tests {
              CREATE TABLE motif_registry (motif_id TEXT PRIMARY KEY, motif_name TEXT, pwm_hash TEXT);
              CREATE TABLE motif_target (motif_id TEXT, target_id TEXT, n_sites INTEGER, best_p REAL, best_score REAL);
              CREATE TABLE pairs (tf_id TEXT, tf_symbol TEXT, target_id TEXT, target_symbol TEXT, n_sites INTEGER, n_motifs INTEGER, best_p REAL, best_score REAL, motifs TEXT, evidence_levels TEXT);
-             CREATE TABLE scan_config (key TEXT PRIMARY KEY, value TEXT);",
+             CREATE TABLE scan_config (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE tf_motif_policy_config (policy TEXT, policy_version TEXT, parameters_json TEXT,
+                 source_file TEXT, source_sha256 TEXT, coordinate_source TEXT, coordinate_sha256 TEXT, row_count INTEGER);",
         )
         .unwrap();
         for i in 0..200 {
             conn.execute("INSERT INTO promoter VALUES (?)", params![format!("g{i:03}")]).unwrap();
         }
         conn.execute("INSERT INTO scan_config VALUES ('motif_library','TEST_JASPAR')", []).unwrap();
+        // Mirrors the real DB: meta.policy is the `best@0.8` label while the
+        // config table stores the short policy `best` plus the versioned label.
+        conn.execute(
+            "INSERT INTO tf_motif_policy_config VALUES ('best','best@0.8-test','{\"rule\":\"test-policy-config\"}','tf_map.tsv','deadbeef','none','',19)",
+            [],
+        )
+        .unwrap();
 
         let add_tf = |id: &str,
                       family: &str,
@@ -2288,7 +2453,7 @@ mod tests {
         let meta = [
             ("schema_version", V3_SCHEMA.to_string()),
             ("policy", "best@0.8".to_string()),
-            ("policy_version", "test-policy".to_string()),
+            ("policy_version", "best@0.8-test".to_string()),
             ("evidence_level", "D".to_string()),
             ("promoter_upstream_bp", "1000".to_string()),
             ("promoter_downstream_bp", "0".to_string()),
@@ -2461,6 +2626,14 @@ mod tests {
         assert_eq!(manifest["alpha"], 0.05);
         assert_eq!(manifest["pack"]["pack_version"], "TEST_PACK");
         assert_eq!(manifest["pack_version"], "TEST_PACK");
+        // The config table row is found by versioned label even though
+        // meta.policy is `best@0.8` and the table's policy column is `best`.
+        assert_eq!(manifest["pack"]["policy_config"]["policy"], "best");
+        assert_eq!(manifest["pack"]["policy_config"]["policy_version"], "best@0.8-test");
+        assert_eq!(manifest["pack"]["policy_config"]["parameters"]["rule"], "test-policy-config");
+        assert_eq!(manifest["pack"]["policy_config"]["row_count"], 19);
+        assert_eq!(manifest["pack"]["policy_config"]["matched_by"], "policy_version");
+        assert_eq!(manifest["pack"]["policy_config_match"], "policy_version=best@0.8-test");
         assert_eq!(manifest["target_cap"], 2);
         assert_eq!(manifest["counts"]["default"]["tf_count"], 2);
         assert_eq!(manifest["counts"]["default"]["pair_count"], 4);
@@ -2498,6 +2671,21 @@ mod tests {
 
         // validate-db accepts the final relations DB.
         crate::cmd_validate_db(&sv(&["--db", final_db.to_str().unwrap()])).unwrap();
+        // ...and rejects an inconsistent audit/full layer.
+        let tampered = dir.join("tampered_full.db");
+        fs::copy(&final_db, &tampered).unwrap();
+        {
+            let c = Connection::open(&tampered).unwrap();
+            c.execute(
+                "UPDATE tf_target_relations_full SET target_rank=999 WHERE tf_id='T9' AND target_rank=1",
+                [],
+            )
+            .unwrap();
+        }
+        let err = crate::cmd_validate_db(&sv(&["--db", tampered.to_str().unwrap()]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tf_target_relations_full"), "{err}");
 
         // Determinism: same input + same --generated-at -> identical TSVs and
         // manifest (timing is the only varying field).
@@ -2557,6 +2745,325 @@ mod tests {
         assert!(err.contains("selected motif"), "{err}");
         assert!(!bad_out.join(DEFAULT_OUTPUT).exists(), "no partial default TSV on failure");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_motif_tf_uses_strongest_motif_sites_and_counts_all_support() {
+        let dir = tmp_dir("multi-motif");
+        let db = dir.join("multi.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE promoter (gene_id TEXT PRIMARY KEY);
+             CREATE TABLE tf_catalogue (tf_id TEXT PRIMARY KEY, tf_symbol TEXT, family TEXT, identification_status TEXT, source TEXT, motif_count INTEGER, target_count INTEGER);
+             CREATE TABLE tf_motif (tf_id TEXT, tf_symbol TEXT, family TEXT, motif_id TEXT, mapping_method TEXT, mapping_status TEXT);
+             CREATE TABLE tf_motif_selected (tf_id TEXT, motif_id TEXT);
+             CREATE TABLE tf_clusters (cluster_id TEXT, member_tf_id TEXT, is_representative INTEGER);
+             CREATE TABLE tf_nonspecific (tf_id TEXT);
+             CREATE TABLE motif_registry (motif_id TEXT PRIMARY KEY, motif_name TEXT, pwm_hash TEXT);
+             CREATE TABLE motif_target (motif_id TEXT, target_id TEXT, n_sites INTEGER, best_p REAL, best_score REAL);
+             CREATE TABLE pairs (tf_id TEXT, tf_symbol TEXT, target_id TEXT, target_symbol TEXT, n_sites INTEGER, n_motifs INTEGER, best_p REAL, best_score REAL, motifs TEXT, evidence_levels TEXT);
+             CREATE TABLE scan_config (key TEXT PRIMARY KEY, value TEXT);",
+        )
+        .unwrap();
+        for i in 0..200 {
+            conn.execute("INSERT INTO promoter VALUES (?)", params![format!("g{i:03}")]).unwrap();
+        }
+        conn.execute("INSERT INTO scan_config VALUES ('motif_library','MULTI_TEST')", []).unwrap();
+        conn.execute("INSERT INTO tf_catalogue VALUES ('X','X','MYB','identified','test',2,3)", []).unwrap();
+        for motif in ["M1", "M2"] {
+            conn.execute(
+                "INSERT INTO tf_motif VALUES ('X','X','MYB',?,'reciprocal_protein_similarity','')",
+                params![motif],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO tf_motif_selected VALUES ('X',?)", params![motif]).unwrap();
+            conn.execute(
+                "INSERT INTO motif_registry (motif_id, motif_name) VALUES (?,?)",
+                params![motif, format!("Motif {motif}")],
+            )
+            .unwrap();
+        }
+        // (motif, target, n_sites, best_p, best_score): strongest motif by
+        // best_p, then n_sites DESC, then motif_id ASC.
+        let targets = [
+            ("g000", [("M1", 5, 2e-7, 10.0), ("M2", 9, 1e-7, 20.0)]),
+            ("g001", [("M1", 4, 1e-7, 15.0), ("M2", 2, 1e-7, 12.0)]),
+            ("g002", [("M1", 3, 5e-6, 8.0), ("M2", 3, 5e-6, 9.0)]),
+        ];
+        for (target, ms) in targets {
+            let sum_sites: i64 = ms.iter().map(|(_, n, _, _)| *n).sum();
+            let best_p = ms.iter().map(|(_, _, p, _)| *p).fold(f64::INFINITY, f64::min);
+            let best_score = ms.iter().map(|(_, _, _, s)| *s).fold(f64::NEG_INFINITY, f64::max);
+            for (motif, n_sites, p, score) in ms {
+                conn.execute(
+                    "INSERT INTO motif_target VALUES (?,?,?,?,?)",
+                    params![motif, target, n_sites, p, score],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO pairs VALUES ('X','X',?,'',?,2,?,?,'M1,M2','D')",
+                params![target, sum_sites, best_p, best_score],
+            )
+            .unwrap();
+        }
+        for (k, v) in [
+            ("schema_version", V3_SCHEMA.to_string()),
+            ("policy", "best@0.8".to_string()),
+            ("policy_version", "best@0.8-multi".to_string()),
+            ("evidence_level", "D".to_string()),
+            ("promoter_upstream_bp", "500".to_string()),
+            ("promoter_downstream_bp", "100".to_string()),
+            (
+                "target_admission",
+                r#"{"min_sites_per_motif":2,"thresholds_file":"motif_thresholds.tsv"}"#.to_string(),
+            ),
+        ] {
+            conn.execute("INSERT INTO meta VALUES (?,?)", params![k, v]).unwrap();
+        }
+        drop(conn);
+        fs::write(
+            dir.join("motif_thresholds.tsv"),
+            "motif_id\tt\tk\tE_gene\tn_decoy_genes\tstatus\tic_total\n\
+             M1\t1e-3\t2\t0.01\t1000\tdecoy\t10.0\n\
+             M2\t1e-4\t2\t0.01\t1000\tdecoy\t10.0\n",
+        )
+        .unwrap();
+        let out = dir.join("out");
+        run(&sv(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--promoter-upstream",
+            "500",
+            "--promoter-downstream",
+            "100",
+        ]))
+        .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join(MANIFEST_OUTPUT)).unwrap()).unwrap();
+        // Correct multi-motif rows must not raise a consistency warning: pairs
+        // n_sites is the sum over supporting motifs while the relation row's
+        // n_sites is the strongest motif's count.
+        assert_eq!(manifest["validation"]["pair_consistency_mismatches"], 0);
+        assert_eq!(manifest["counts"]["default"]["pair_count"], 3);
+        let conn = Connection::open(out.join(DB_OUTPUT)).unwrap();
+        let rows: Vec<(String, String, i64, i64, f64, f64, String, String, f64, f64, i64)> = conn
+            .prepare(
+                "SELECT target_id, motif_id, n_sites, n_supporting_motifs, best_p, motif_threshold_t,
+                        site_tier, confidence_label, stat_weight, best_score, target_rank
+                 FROM tf_target_relations ORDER BY target_rank",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        // g000: M2 wins on best_p; n_sites=9 (not the sum 14), 2 supporting motifs.
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2, rows[0].3),
+            ("g000", "M2", 9, 2)
+        );
+        assert!((rows[0].4 - 1e-7).abs() < 1e-30);
+        assert!((rows[0].8 - 3.0).abs() < 1e-12, "weight {}", rows[0].8);
+        assert!((rows[0].9 - 20.0).abs() < 1e-12);
+        // g001: same best_p; M1 wins on n_sites 4 > 2; t=1e-3 -> weight clamps at 4.
+        assert_eq!(
+            (rows[1].0.as_str(), rows[1].1.as_str(), rows[1].2, rows[1].3),
+            ("g001", "M1", 4, 2)
+        );
+        assert!((rows[1].8 - 4.0).abs() < 1e-12, "weight {}", rows[1].8);
+        assert!((rows[1].9 - 15.0).abs() < 1e-12);
+        // g002: same best_p and same n_sites; motif_id ASC picks M1.
+        assert_eq!(
+            (rows[2].0.as_str(), rows[2].1.as_str(), rows[2].2, rows[2].3),
+            ("g002", "M1", 3, 2)
+        );
+        assert!((rows[2].8 - (200.0_f64).log10()).abs() < 1e-12);
+        assert!((rows[2].9 - 9.0).abs() < 1e-12);
+        assert!(rows.iter().all(|r| r.10 >= 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_prior_reads_final_layers_and_omits_unenforced_min_sites() {
+        let dir = tmp_dir("module-prior");
+        let db = dir.join("background.db");
+        make_fixture_db(&db);
+        fs::write(dir.join("motif_thresholds.tsv"), thresholds_text()).unwrap();
+        let out = dir.join("out");
+        run(&sv(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--promoter-upstream",
+            "500",
+            "--promoter-downstream",
+            "100",
+            "--target-cap",
+            "2",
+        ]))
+        .unwrap();
+        let final_db = out.join(DB_OUTPUT);
+        let targets = dir.join("targets.txt");
+        fs::write(&targets, "g000\ng001\ng009\ng010\ng011\ng030\n").unwrap();
+        let universe = dir.join("universe.txt");
+        fs::write(&universe, (0..100).map(|i| format!("g{i:03}\n")).collect::<String>()).unwrap();
+        let mp = |name: &str, extra: &[&str]| -> Result<serde_json::Value> {
+            let path = dir.join(name);
+            let mut args = sv(&[
+                "--db",
+                final_db.to_str().unwrap(),
+                "--targets",
+                targets.to_str().unwrap(),
+                "--universe",
+                universe.to_str().unwrap(),
+                "--out",
+                path.to_str().unwrap(),
+            ]);
+            args.extend(extra.iter().map(|s| s.to_string()));
+            crate::module_prior::run(&args)?;
+            Ok(serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap())
+        };
+
+        // Default prior: only tf_target_relations; the 2% layer keeps T1/T9.
+        let v = mp("mp-default.json", &["--require-relations"]).unwrap();
+        assert_eq!(v["prior_layer"], "default");
+        assert_eq!(v["include_extended"], false);
+        assert_eq!(v["layer"]["key"], "default");
+        assert_eq!(v["layer"]["min_sites"], 2, "default enforces the 2-site admission rule");
+        assert_eq!(v["layer"]["tf_count"], 2);
+        assert_eq!(v["layer"]["pair_count"], 4);
+        assert_eq!(v["layer"]["target_cap"], 2);
+        assert_eq!(v["layer"]["max_target_fraction"], 0.02);
+        assert_eq!(v["layer"]["promoter_upstream"], 500);
+        assert_eq!(v["layer"]["promoter_downstream"], 100);
+        assert_eq!(v["layer"]["target_fraction_denominator"], 200);
+        assert_eq!(v["layer_counts"]["default"]["tf_count"], 2);
+        assert_eq!(v["layer_counts"]["extended"]["tf_count"], 4);
+        assert_eq!(v["excluded"]["in_default"], 2);
+        assert_eq!(v["excluded"]["in_extended"], 4);
+        assert_eq!(v["excluded"]["broad"], 2);
+        assert_eq!(v["excluded"]["overbroad"], 1);
+        assert_eq!(v["catalogue_available"], true);
+        assert_eq!(v["catalogue_tf_count"], 10);
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let t1 = rows.iter().find(|r| r["tf_id"] == "T1").unwrap();
+        assert_eq!(t1["module_targets"], 2);
+        assert_eq!(t1["truncated"], false);
+        assert_eq!(t1["n_targets_before_cap"], 2);
+        let t9 = rows.iter().find(|r| r["tf_id"] == "T9").unwrap();
+        assert_eq!(t9["module_targets"], 2);
+        assert_eq!(t9["truncated"], true);
+        assert_eq!(t9["n_targets_before_cap"], 4);
+        assert_eq!(t9["n_sites"], 2);
+        assert_eq!(t9["confidence_label"], "high");
+        let edges = v["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 4, "edges are restricted to the selected layer and module");
+        assert_eq!(v["edges_truncated"], false);
+        assert!(edges.iter().all(|e| e["target_id"].as_str().unwrap().starts_with('g')));
+
+        // Extended layer: reads only tf_target_relations_extended. It keeps
+        // n_sites=1 rows (T9 g010), so it must NOT advertise the default-only
+        // ">= 2 sites" rule via layer.min_sites.
+        let ext = mp("mp-extended.json", &["--require-relations", "--include-extended"]).unwrap();
+        assert_eq!(ext["prior_layer"], "extended");
+        assert_eq!(ext["include_extended"], true);
+        assert_eq!(ext["layer"]["key"], "extended");
+        assert_eq!(ext["layer"]["max_target_fraction"], 0.1);
+        assert!(ext["layer"]["min_sites"].is_null(), "extended does not enforce min_sites=2");
+        assert_eq!(ext["layer"]["tf_count"], 4);
+        assert_eq!(ext["layer"]["pair_count"], 8);
+        assert_eq!(ext["rows"].as_array().unwrap().len(), 2);
+        let ext_json = ext["rows"].as_array().unwrap().iter().find(|r| r["tf_id"] == "T9").unwrap();
+        assert_eq!(ext_json["module_targets"], 2);
+
+        // Raw pairs are rejected unless the caller explicitly opts into legacy
+        // audit; the explicit opt-in is labelled prior_layer=legacy and never
+        // carries final-layer metadata.
+        let rejected = dir.join("mp-raw-rejected.json");
+        let err = crate::module_prior::run(&sv(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--universe",
+            universe.to_str().unwrap(),
+            "--out",
+            rejected.to_str().unwrap(),
+            "--require-relations",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("raw pairs are not an accepted default prior"), "{err}");
+        assert!(!rejected.exists(), "rejected query must not publish an output file");
+
+        let legacy_out = dir.join("mp-legacy.json");
+        crate::module_prior::run(&sv(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--universe",
+            universe.to_str().unwrap(),
+            "--out",
+            legacy_out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let legacy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&legacy_out).unwrap()).unwrap();
+        assert_eq!(legacy["prior_layer"], "legacy");
+        assert!(legacy["layer"].is_null());
+        assert!(legacy["excluded"].is_null());
+        assert!(legacy["edges"].is_null());
+        assert_eq!(legacy["catalogue_available"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_config_lookup_prefers_version_then_short_policy() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tf_motif_policy_config (policy TEXT, policy_version TEXT, parameters_json TEXT,
+                source_file TEXT, source_sha256 TEXT, coordinate_source TEXT, coordinate_sha256 TEXT, row_count INTEGER);
+             INSERT INTO tf_motif_policy_config VALUES
+                ('best','best@0.8-run','{\"rule\":\"run\"}','tf_map.tsv','abc','none','',7);",
+        )
+        .unwrap();
+        // Exact version wins.
+        let (value, matched) = load_policy_config(&conn, "best@0.8", "best@0.8-run").unwrap().unwrap();
+        assert_eq!(matched, "policy_version=best@0.8-run");
+        assert_eq!(value["parameters"]["rule"], "run");
+        assert_eq!(value["matched_by"], "policy_version");
+
+        // Regression: meta.policy=`best@0.8` vs config.policy=`best` used to
+        // return None. A stale/missing meta.policy_version must fall back to
+        // the short policy family derived from the `@` label.
+        let (value, matched) = load_policy_config(&conn, "best@0.8", "stale-version").unwrap().unwrap();
+        assert_eq!(matched, "policy_prefix=best");
+        assert_eq!(value["matched_by"], "policy_prefix");
+        assert_eq!(value["policy"], "best");
+        assert_eq!(value["row_count"], 7);
+
+        // Meta policy absent: derive the family from the versioned label.
+        let (_, matched) = load_policy_config(&conn, "", "best@0.8-run").unwrap().unwrap();
+        assert_eq!(matched, "policy_version=best@0.8-run");
+        let (_, matched) = load_policy_config(&conn, "", "best@0.9-run").unwrap().unwrap();
+        assert_eq!(matched, "policy_prefix_from_version=best");
+
+        // No match at all is reported as None (caller adds a warning), never a
+        // silently fabricated row.
+        assert!(load_policy_config(&conn, "other@0.8", "other@0.8-run").unwrap().is_none());
     }
 
     /// Real-data acceptance. Opt-in so normal `cargo test` stays fast:

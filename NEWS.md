@@ -58,6 +58,24 @@
   `catalogue_tf_count`, `edges` (module-restricted, `stat_weight` sorted, cap
   50,000 + `edges_truncated`), relation row fields, provenance and warnings.
   Enrichment uses the selected layer + the copied `promoter` universe.
+- **Review fixes (Phase 1 code review):**
+  - `relations` now fills `manifest.pack.policy_config` again: the config row is
+    matched by exact `policy_version` first, then by the short policy family
+    (`best`) when `meta.policy` is `best@0.8`; `policy_config_match` records the
+    key that matched and a warning is emitted when the table/row is missing.
+    Previously `WHERE policy = meta.policy` matched nothing and silently wrote
+    `null`. `validate-db` also checks the optional full/audit table
+    (`in_full` membership, column types, contiguous ranks/pre-cap counts).
+  - The thresholds stage now uses the same null as the scan: an explicit
+    `--background` alone selects the uniform model in `thresholds` (it used to
+    stay `empirical`, so the pipeline's uniform-mode calibration was run
+    against a different null). `--background` with a non-uniform
+    `--background-mode` is rejected, and `pipeline` forwards the resolved mode
+    explicitly.
+  - `module-prior` omits `layer.min_sites` for the extended layer: extended
+    keeps k=1 motif rows with `n_sites=1` (27,491 rows in the 500+100 DB), so
+    the default `>=2 sites` admission rule must not be advertised for it. The
+    default layer still reports `min_sites=2`.
 
 ## Unreleased (2026-12-16)
 

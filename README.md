@@ -358,7 +358,11 @@ writing `motif_thresholds.tsv` plus `thresholds-motifs.jaspar` into
 `--out-dir`. Threshold failures abort the pipeline; there is no silent fixed-p
 fallback. The scan promoter FASTA (`>gene|chrom:start-end(strand)`) is read by
 `thresholds` directly: headers are reduced to the gene ID, so no second
-gene-ID-only FASTA is required. `pipeline-report.json` records
+gene-ID-only FASTA is required. The null model is forwarded explicitly: an
+explicit `--background` selects the uniform model for both the scan and the
+thresholds stage (passing `--background` with a non-uniform
+`--background-mode` is rejected), and the empirical/Markov modes use the same
+promoter composition in both stages. `pipeline-report.json` records
 `promoter_window` and a `background_parameters` block (window, thresholds file,
 pvalue, background mode and all background input artifact paths) so the
 calibrated window/thresholds cannot be lost between stages.
@@ -711,7 +715,9 @@ DB read-only and writes:
 - `manifest.json` — declared window (`promoter_upstream_bp` /
   `promoter_downstream_bp`), alpha, policy, `--pack-version` label (the
   background DB does not carry one; omitted → `null`/`unknown`), motif-library
-  hashes, rules
+  hashes, `pack.policy_config` (the matching `tf_motif_policy_config` row,
+  looked up by exact `policy_version` first and then by the short policy family
+  such as `best`; `policy_config_match` records which key matched), rules
   version, cap, ordering, target-fraction denominator, counts, excluded
   breakdown, validation counters, warnings and SHA-256/bytes of every output;
 - `tf_target_relations.db` — SQLite with `tf_target_relations`,
@@ -749,8 +755,10 @@ ambiguous and 69 tied TFs (plus 260 in default). The source DB's stale
 finalize window is recorded in `manifest.json`/SQLite with a warning and the
 raw DB is left byte-identical. `validate-db --db tf_target_relations.db`
 recognizes this schema and re-checks layer invariants, catalogue membership and
-manifest counts.
+manifest counts; when `--full` was emitted it also checks the audit layer's
+column types, TF membership (`tf_catalogue.in_full`), contiguous ranks and
+`n_targets_before_cap` counts.
 
 ### Module candidate TF analysis
 
-`regutrace module-prior --db tf_target_relations.db --targets module-genes.txt --universe network-genes.txt --out candidates.json --require-relations` runs read-only candidate enrichment over the **final default table** (`tf_target_relations`); `--include-extended` reads only `tf_target_relations_extended` and adds an explicit warning. `--require-relations` rejects a raw `pairs` DB with an actionable error; without it, legacy raw backgrounds are still readable for audit only and are labelled `prior_layer=legacy`. The eligible universe is network genes intersected with the DB scanned promoters (the final DB carries the 101,040-row `promoter` table); unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. Sidecar JSON includes `prior_layer`, `include_extended`, `layer` (window, alpha, cap, max fraction, mapping policy, rules/method version, confidence policy, denominator), `layer_counts`, `excluded` (catalogue reason counts plus `in_default`/`in_extended`), `catalogue_available`, `catalogue_tf_count`, `edges` (module-restricted relation rows sorted by `stat_weight` descending, capped at 50,000 with `edges_truncated`), provenance and warnings. Rows carry the relation fields (`confidence_label`, `stat_weight`, `n_sites`, `n_supporting_motifs`, `motif_id`, `motif_name`, `best_score`, `motif_threshold_t`, `mapping_status`, `mapping_tier`, `site_tier`, `target_fraction`, `truncated`, `n_targets_before_cap`, `broad`, `cluster_id`, `is_representative`; `excluded_reason` is omitted for included rows). The default layer never falls back to raw `pairs`. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.
+`regutrace module-prior --db tf_target_relations.db --targets module-genes.txt --universe network-genes.txt --out candidates.json --require-relations` runs read-only candidate enrichment over the **final default table** (`tf_target_relations`); `--include-extended` reads only `tf_target_relations_extended` and adds an explicit warning. `--require-relations` rejects a raw `pairs` DB with an actionable error; without it, legacy raw backgrounds are still readable for audit only and are labelled `prior_layer=legacy`. The eligible universe is network genes intersected with the DB scanned promoters (the final DB carries the 101,040-row `promoter` table); unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. Sidecar JSON includes `prior_layer`, `include_extended`, `layer` (window, alpha, cap, max fraction, mapping policy, rules/method version, confidence policy, denominator), `layer_counts`, `excluded` (catalogue reason counts plus `in_default`/`in_extended`), `catalogue_available`, `catalogue_tf_count`, `edges` (module-restricted relation rows sorted by `stat_weight` descending, capped at 50,000 with `edges_truncated`), provenance and warnings. Rows carry the relation fields (`confidence_label`, `stat_weight`, `n_sites`, `n_supporting_motifs`, `motif_id`, `motif_name`, `best_score`, `motif_threshold_t`, `mapping_status`, `mapping_tier`, `site_tier`, `target_fraction`, `truncated`, `n_targets_before_cap`, `broad`, `cluster_id`, `is_representative`; `excluded_reason` is omitted for included rows). `layer.min_sites` is emitted only for the default layer (the `>=2` admission rule); the extended layer deliberately keeps k=1 motif rows with `n_sites=1`, so it omits `min_sites` instead of advertising a rule it does not enforce. The default layer never falls back to raw `pairs`. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.

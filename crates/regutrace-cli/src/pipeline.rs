@@ -977,8 +977,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     .context("write scanned motif subset for thresholds")?;
     if subset != threshold_motif_ids.len() {
         bail!(
-            "{} scanned motif(s) are missing from the pack motif library; cannot calibrate per-motif thresholds",
-            threshold_motif_ids.len() - subset
+            "{} mapped motif(s) are missing from the pack motif library; cannot calibrate per-motif thresholds for them",
+            threshold_motif_ids.len().saturating_sub(subset)
         );
     }
     let threshold_pvalue_grid = ["1e-4", "1e-5", "1e-6"];
@@ -1010,6 +1010,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "--seed".to_owned(),
             threshold_seed.to_string(),
         ];
+        // Forward the resolved null explicitly. `--background` supplies the
+        // complete uniform null; the mode is also sent so the thresholds stage
+        // can never fall back to empirical just because `--background` alone
+        // was passed (see thresholds::resolve_background_mode).
+        targs.extend(["--background-mode".to_owned(), background_mode.clone()]);
         if background_mode == "uniform" {
             targs.extend([
                 "--background".to_owned(),
@@ -1021,8 +1026,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     effective_background[3]
                 ),
             ]);
-        } else {
-            targs.extend(["--background-mode".to_owned(), background_mode.clone()]);
         }
         if let Some(threads) = threads {
             targs.extend(["--threads".to_owned(), threads.to_string()]);

@@ -28,10 +28,15 @@ use crate::Args;
 /// Build threshold-calibration promoters from a FASTA. Headers written by
 /// `regutrace scan --promoters-out` (`gene|chrom:start-end(strand)`) are
 /// reduced to their gene ID so thresholds can consume the scan FASTA directly.
-pub(crate) fn promoters_from_fasta(fa: &regutrace_core::fasta::Fasta) -> Vec<promoter::Promoter> {
+pub(crate) fn promoters_from_fasta(fa: &regutrace_core::fasta::Fasta) -> Result<Vec<promoter::Promoter>> {
     let mut promoters = Vec::with_capacity(fa.order.len());
     for id in &fa.order {
         let gene_id = regutrace_core::fasta::promoter_gene_id(id);
+        let seq = fa
+            .seqs
+            .get(id)
+            .with_context(|| format!("promoter FASTA record {id:?} has no sequence"))?
+            .clone();
         promoters.push(promoter::Promoter {
             gene_id: gene_id.to_string(),
             symbol: gene_id.to_string(),
@@ -39,10 +44,35 @@ pub(crate) fn promoters_from_fasta(fa: &regutrace_core::fasta::Fasta) -> Vec<pro
             strand: '+',
             start: 0,
             end: 0,
-            seq: fa.seqs.get(id).unwrap().clone(),
+            seq,
         });
     }
-    promoters
+    Ok(promoters)
+}
+
+/// Resolve the null model for calibration from the CLI flags.
+///
+/// An explicit `--background` supplies the whole null and therefore selects
+/// the uniform model (exactly like `scan`/`pipeline`); `--background-mode`
+/// selects the empirical models. Passing an explicit background together with
+/// a non-uniform mode is rejected instead of silently ignoring one of them.
+/// Before this helper existed, `--background` alone left the mode at
+/// `empirical`, so the thresholds stage of `pipeline` (which forwards only
+/// `--background` in uniform mode) was calibrated against a different null
+/// than the scan it was calibrating for.
+fn resolve_background_mode(mode: Option<String>, has_explicit_background: bool) -> Result<String> {
+    let mode = match (mode, has_explicit_background) {
+        (Some(mode), true) if mode != "uniform" => {
+            bail!("--background and --background-mode {mode} are mutually exclusive")
+        }
+        (Some(mode), _) => mode,
+        (None, true) => "uniform".to_string(),
+        (None, false) => "empirical".to_string(),
+    };
+    if !matches!(mode.as_str(), "uniform" | "empirical" | "empirical_markov1") {
+        bail!("--background-mode must be uniform, empirical or empirical_markov1");
+    }
+    Ok(mode)
 }
 
 #[derive(Clone, Debug)]
@@ -220,18 +250,20 @@ pub fn run(raw: &[String]) -> Result<()> {
     };
 
     let fa = regutrace_core::fasta::read_fasta(Path::new(&promoters_path))?;
-    let promoters = promoters_from_fasta(&fa);
+    let promoters = promoters_from_fasta(&fa)?;
     if promoters.is_empty() {
         bail!("no promoter sequences in {promoters_path}");
     }
     let promoter_len = promoters.iter().map(|p| p.seq.len()).max().unwrap_or(0).max(1);
 
+    let explicit_background = get("--background");
+    let background_mode = resolve_background_mode(get("--background-mode"), explicit_background.is_some())?;
     let mut args = Args::default();
     args.promoters = Some(Path::new(&promoters_path).to_path_buf());
     args.motifs = Some(Path::new(&motifs_path).to_path_buf());
     args.out = Some(Path::new(&out_path).to_path_buf());
-    args.background_mode = get("--background-mode").unwrap_or_else(|| "empirical".into());
-    if let Some(bg) = get("--background") {
+    args.background_mode = background_mode;
+    if let Some(bg) = explicit_background {
         let parts = parse_f64_list(&bg, "background")?;
         if parts.len() != 4 {
             bail!("--background needs four comma-separated frequencies (A,C,G,T)");
@@ -356,6 +388,70 @@ mod tests {
     }
 
     #[test]
+    fn explicit_background_selects_uniform_and_conflicts_with_other_modes() {
+        // `--background` alone is an explicit uniform null (same rule as scan).
+        assert_eq!(resolve_background_mode(None, true).unwrap(), "uniform");
+        assert_eq!(resolve_background_mode(Some("uniform".into()), true).unwrap(), "uniform");
+        // Default without either flag stays empirical.
+        assert_eq!(resolve_background_mode(None, false).unwrap(), "empirical");
+        assert_eq!(
+            resolve_background_mode(Some("empirical_markov1".into()), false).unwrap(),
+            "empirical_markov1"
+        );
+        assert!(resolve_background_mode(Some("empirical".into()), true).is_err());
+        assert!(resolve_background_mode(Some("bogus".into()), false).is_err());
+    }
+
+    #[test]
+    fn background_flag_runs_without_background_mode() {
+        // Regression: `--background` used to be parsed but ignored because the
+        // mode stayed empirical. It must now select the uniform model.
+        let dir = std::env::temp_dir().join(format!(
+            "regutrace-thresholds-background-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("promoters.fa");
+        std::fs::write(&fasta, ">G1|Chr1:1-40(+)\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+        let motifs = dir.join("motifs.jaspar");
+        std::fs::write(
+            &motifs,
+            ">M1 TEST\nA [ 10 0 0 0 ]\nC [ 0 10 0 0 ]\nG [ 0 0 10 0 ]\nT [ 0 0 0 10 ]\n",
+        )
+        .unwrap();
+        let out = dir.join("motif_thresholds.tsv");
+        let args = vec![
+            "--promoters".to_owned(),
+            fasta.to_string_lossy().into_owned(),
+            "--motifs".to_owned(),
+            motifs.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            out.to_string_lossy().into_owned(),
+            "--background".to_owned(),
+            "0.4,0.1,0.1,0.4".to_owned(),
+            "--one-strand".to_owned(),
+            "--pvalue-grid".to_owned(),
+            "1e-4".to_owned(),
+            "--k-grid".to_owned(),
+            "1".to_owned(),
+            "--alpha".to_owned(),
+            "0.5".to_owned(),
+            "--decoy-multiplier".to_owned(),
+            "1".to_owned(),
+            "--threads".to_owned(),
+            "1".to_owned(),
+        ];
+        run(&args).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.lines().any(|line| line.starts_with("M1\t")), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scan_header_fasta_round_trips_through_thresholds() {
         // Producer: the exact scan --promoters-out writer.
         let dir = std::env::temp_dir().join(format!(
@@ -395,7 +491,7 @@ mod tests {
 
         // Consumer: read_fasta + the gene-ID projection used by thresholds.
         let fa = regutrace_core::fasta::read_fasta(&fasta).unwrap();
-        let read = promoters_from_fasta(&fa);
+        let read = promoters_from_fasta(&fa).unwrap();
         let ids: Vec<&str> = read.iter().map(|p| p.gene_id.as_str()).collect();
         assert_eq!(ids, vec!["G1", "G2"]);
 

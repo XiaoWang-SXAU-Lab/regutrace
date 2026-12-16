@@ -275,11 +275,15 @@ fn run_legacy(
     use sha2::{Digest, Sha256};
     let group_ids: BTreeMap<String, String> = signatures
         .iter()
-        .map(|(tf, pwms)| {
-            let sig = serde_json::to_vec(pwms).unwrap();
-            (tf.clone(), format!("PWM-{:x}", Sha256::digest(&sig))[..16].to_string())
+        .map(|(tf, pwms)| -> Result<(String, String)> {
+            let sig = serde_json::to_vec(pwms)
+                .with_context(|| format!("serialize PWM signature for {tf}"))?;
+            Ok((
+                tf.clone(),
+                format!("PWM-{:x}", Sha256::digest(&sig))[..16].to_string(),
+            ))
         })
-        .collect();
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let mut group_counts = BTreeMap::<String, usize>::new();
     for group in group_ids.values() {
         *group_counts.entry(group.clone()).or_default() += 1;
@@ -339,7 +343,9 @@ fn run_legacy(
     }
     let tested_tfs = rows.len();
     if scanned {
-        let q = enrich::bh_qvalues(&rows.iter().map(|r| r.enrichment_p.unwrap()).collect::<Vec<_>>());
+        // All rows have a p-value when `scanned` is true; fall back to 1.0
+        // instead of panicking if that invariant ever changes.
+        let q = enrich::bh_qvalues(&rows.iter().map(|r| r.enrichment_p.unwrap_or(1.0)).collect::<Vec<_>>());
         for (row, q) in rows.iter_mut().zip(q) {
             row.fdr = Some(q);
         }
@@ -628,7 +634,7 @@ fn run_relations(
 
     let tested_tfs = rows.len();
     if scanned {
-        let q = enrich::bh_qvalues(&rows.iter().map(|r| r.enrichment_p.unwrap()).collect::<Vec<_>>());
+        let q = enrich::bh_qvalues(&rows.iter().map(|r| r.enrichment_p.unwrap_or(1.0)).collect::<Vec<_>>());
         for (row, q) in rows.iter_mut().zip(q) {
             row.fdr = Some(q);
         }
@@ -701,6 +707,16 @@ fn run_relations(
     } else {
         meta_f64("max_target_fraction")?.unwrap_or(0.02)
     };
+    // `min_sites` is the target-admission minimum that the selected layer
+    // actually enforces. The default layer has no row below it; the extended
+    // layer deliberately keeps k=1 motif rows (n_sites=1), so advertising the
+    // default ">= 2 sites" rule for extended would be false (the UI renders
+    // any non-null value as `>=N sites`). Omit it for extended.
+    let min_sites = if include_extended {
+        None
+    } else {
+        meta_i64("min_sites")?
+    };
     let layer = Layer {
         key: layer_key.to_string(),
         tf_count,
@@ -710,7 +726,7 @@ fn run_relations(
         alpha: meta_f64("alpha")?,
         max_target_fraction: Some(max_fraction),
         target_cap: meta_i64("target_cap")?,
-        min_sites: meta_i64("min_sites")?,
+        min_sites,
         mapping_policy: meta_value(conn, "mapping_policy")?.unwrap_or_else(|| "strict_rbh_only".to_string()),
         rules_version: meta_value(conn, "rules_version")?.unwrap_or_default(),
         method_version: meta_value(conn, "method_version")?.unwrap_or_default(),

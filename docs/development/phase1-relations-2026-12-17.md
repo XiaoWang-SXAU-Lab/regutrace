@@ -162,3 +162,71 @@ default rows 226 / edges 793; extended rows 331 / edges 1,456.
   to `target_id` and record a warning (no annotation table exists in the DB).
 - The sample provenance estimate high≈7,199 was approximate; exact rule count
   is 7,204 high / 230,107 medium (sum 237,311).
+
+## Code review (2026-12-17, `reviewer-phase1`)
+
+Reviewed `229e880` with `code-review-skill`; the review report (scope, findings,
+verification, residual items) is at
+`_rsWGCNA-local/reviews/phase1-review.md`. Review fixes in the follow-up commit:
+
+- **`manifest.pack.policy_config` was always null (lead-reported, verified).**
+  The lookup used `WHERE policy = meta.policy` (`best@0.8`) while
+  `tf_motif_policy_config.policy` stores the short family `best` (the versioned
+  label is in `policy_version`). Finalize now matches exact `policy_version`
+  first, then exact/short policy (`best`, derived from the `@` label) and
+  records `pack.policy_config_match`; missing table/row adds a warning instead
+  of silently writing null. The 500+100 and clean-pack DBs both store
+  `policy='best'` + a matching `policy_version`, so both are covered. Re-running
+  the 500+100 finalize produces the same TSV counts/hashes with
+  `policy_config_match=policy_version=best@0.8-darmor-2026-12-16` and the
+  config row (`overlap_threshold=0.8`, `row_count=467`, source hash) present.
+- **Thresholds null model diverged from the scan in uniform mode.**
+  `thresholds` parsed `--background` but left the mode at `empirical`, while
+  `pipeline` forwarded only `--background` in uniform mode (`pipeline` now
+  forwards `--background-mode` explicitly too). An explicit `--background`
+  now selects `uniform` in `thresholds` (same rule as `scan`), and passing it
+  with a non-uniform `--background-mode` is rejected. Empirical /
+  `empirical_markov1` still derive the same promoter-composition null in both
+  stages.
+- **`module-prior` advertised `>=2 sites` for the extended layer.** Extended
+  deliberately retains k=1 motif rows with `n_sites=1` (27,491 rows in the
+  500+100 DB), while `layer.min_sites` came from `min_sites_per_motif=2` and the
+  dashboard renders any non-null value as `>=N sites`. `min_sites` is now
+  emitted only for the default layer; extended omits it. Default still reports
+  `min_sites=2`; no Go contract field is required (the dashboard's real-DB test
+  does not assert `MinSites`).
+- **`validate-db` did not check the audit/full layer.** When
+  `--full` is emitted, `validate-db` now checks `tf_target_relations_full`
+  columns/types, `tf_catalogue.in_full` membership both ways, contiguous
+  ranks/`n_targets_before_cap`, `truncated=0`, and the `meta.counts.full`
+  pair/TF counts; it also rejects a missing/unexpected full table.
+- **Multi-motif consistency check false positive.** `pairs.n_sites` is the SUM
+  over supporting motifs while the relation row's `n_sites` is the strongest
+  motif's count; comparing the two flagged every correct multi-motif TF. The
+  check now compares `pairs.n_sites` to the joined supporting-motif sum; a
+  synthetic multi-motif test covers `n_supporting_motifs`, strongest-motif
+  `n_sites`, tie-breaks (`best_p`, `n_sites DESC`, `motif_id ASC`), `best_score`
+  max, threshold/tier/weight.
+- **Small hardening:** `promoters_from_fasta` returns `Result` (no unwrap on a
+  missing sequence); the motif-subset mismatch maths cannot underflow and its
+  message says "mapped" (the scan skips motifs absent from the library);
+  `module_prior` no longer unwraps serialization / enrichment p-values.
+
+Review verification after fixes: `cargo test --workspace` **75 CLI unit +
+9 `tests/cli.rs` + 2 `tests/phase3.rs` + 88 core = 174 passed, 0 failed**;
+`cargo check --workspace --all-targets` clean (no warnings);
+`cargo clippy`/`cargo fmt` unavailable (components not installed in this
+toolchain); `git diff --check` clean.
+
+Real 500+100 acceptance re-run into an independent temp out-dir (raw DB and
+the implementer's output directory untouched) passed in 68s: default 260 /
+237,311 (2 capped; high 7,204 / medium 230,107), extended 365 / 447,311
+(107 capped), full 411 / 1,030,168, catalogue 6,028, excluded unchanged,
+`pair_consistency_mismatches=0`, manifest hashes/bytes match every output,
+raw DB SHA-256 unchanged, and `pack.policy_config_match` populated. The
+existing 500+100 output directory was **not** overwritten: its manifest still
+has `policy_config: null` and its embedded DB manifest predates this fix;
+regenerate it with the fixed binary (`relations ... --pack-version
+plant-jaspar-2024-rbh --full`) before publishing. The clean-pack
+`plant-pfam-jaspar-v1` relations run likewise needs a re-run to pick up
+`policy_config`; its counts are unchanged by these fixes.
