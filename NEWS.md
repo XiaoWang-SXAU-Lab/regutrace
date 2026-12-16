@@ -1,5 +1,64 @@
 # News
 
+## Unreleased (2026-12-17)
+
+- **Phase 1 default TF–target relations:** new `regutrace relations --db
+  <background.db> --out-dir <dir> [--thresholds <tsv>] [--full]` finalizes a
+  schema-v3 background DB (opened read-only) into
+  `tf_target_relations.tsv` (default), `tf_target_relations.extended.tsv`,
+  `tf_catalogue.tsv`, `manifest.json`, `tf_target_relations.db`, and optional
+  `tf_target_relations.full.tsv` (`--full`). Rules: strict_rbh mapping only,
+  representative cluster members only, default `target_fraction <= 2%` using
+  the scanned-promoter denominator, extended `<= 10%`, per-TF cap 2,000 by
+  `best_p ASC, n_sites DESC, target_id ASC`; `broad`/`overbroad` flags and one
+  `excluded_reason` per catalogue TF. Relations carry
+  `mapping_tier`/`site_tier`/`confidence_label` (`min`, high/medium only in
+  default/extended) and `stat_weight = clamp(log10(t_motif/best_p), 0, 4)`;
+  `n_sites` is the strongest supporting motif's independent site count and
+  `n_supporting_motifs` the selected-motif support count. No global
+  `n_sites>=2` filter is added (default naturally has none below 2; extended
+  retains k=1 motif rows). Empty `tf_motif.mapping_status` with
+  `mapping_method=reciprocal_protein_similarity` normalizes to `strict_rbh`;
+  tied candidates are excluded.
+- **Verified on the 500+100 α=0.05 Darmor background:** default **260 TFs /
+  237,311 pairs** (high 7,204, medium 230,107; 2 capped TFs), extended
+  **365 / 447,311** (107 capped), full **411 / 1,030,168**; catalogue 6,028 TFs
+  (overbroad 21, broad 105, cluster non-representative 25, no-target 56,
+  no-motif 5,301, ambiguous 191, tied 69). The source DB's stale meta window
+  (1000/0) is never rewritten: finalize accepts `--promoter-upstream 500
+  --promoter-downstream 100`, records them in manifest/SQLite and warns about
+  the mismatch; the raw DB stays byte-identical. `validate-db` now also
+  recognizes the final relations schema (`regutrace-tf-target-relations-v1`).
+  `--pack-version <label>` records the reference-pack label in
+  `manifest.pack.pack_version` and SQLite `meta.pack_version` (the background
+  DB has no pack-version column; the 500+100 run is labelled
+  `plant-jaspar-2024-rbh`).
+- **Default promoter window is now TSS −500/+100** in `scan` and `pipeline`.
+  A reference-pack manifest only overrides the window when it declares both
+  `defaults.promoter_len` and `defaults.downstream`; legacy packs with only
+  `promoter_len` (the current 1000) are ignored, and explicit CLI flags always
+  win. The shared reference pack was not edited.
+- **Thresholds joined the default pipeline:** `pipeline` calibrates α=0.05
+  decoy thresholds on the actually scanned motifs (`--thresholds-alpha
+  <a>`, default 0.05) and writes `motif_thresholds.tsv` +
+  `thresholds-motifs.jaspar`; failures abort rather than falling back to a
+  fixed p. `pipeline-report.json` gains `promoter_window`, `thresholds` and a
+  `background_parameters` block (window/thresholds/pvalue/background and all
+  background input paths).
+- **Promoter FASTA header round-trip fixed:** `scan --promoters-out` headers
+  `>gene|chrom:start-end(strand)` are reduced to the gene ID by
+  `fasta::promoter_gene_id`; `thresholds` reads the scan FASTA directly, so no
+  gene-ID-only copy is needed. The writer lives in `promoter::write_fasta` and
+  is shared with tests.
+- **`module-prior` final relations layer:** default reads only
+  `tf_target_relations`; `--include-extended` reads only
+  `tf_target_relations_extended`; `--require-relations` rejects raw `pairs`
+  DBs. Sidecar adds `prior_layer`, `layer`, `layer_counts`, `excluded`
+  (reason counts + `in_default`/`in_extended`), `catalogue_available`,
+  `catalogue_tf_count`, `edges` (module-restricted, `stat_weight` sorted, cap
+  50,000 + `edges_truncated`), relation row fields, provenance and warnings.
+  Enrichment uses the selected layer + the copied `promoter` universe.
+
 ## Unreleased (2026-12-16)
 
 - **Threshold redesign T1–T6 landed:** dinucleotide-preserving decoy shuffles

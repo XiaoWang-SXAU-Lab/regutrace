@@ -25,6 +25,26 @@ use regutrace_core::threshold::{Site, ThresholdChoice};
 use crate::scan_phase3::{BackgroundModel, background_model, scanner_for};
 use crate::Args;
 
+/// Build threshold-calibration promoters from a FASTA. Headers written by
+/// `regutrace scan --promoters-out` (`gene|chrom:start-end(strand)`) are
+/// reduced to their gene ID so thresholds can consume the scan FASTA directly.
+pub(crate) fn promoters_from_fasta(fa: &regutrace_core::fasta::Fasta) -> Vec<promoter::Promoter> {
+    let mut promoters = Vec::with_capacity(fa.order.len());
+    for id in &fa.order {
+        let gene_id = regutrace_core::fasta::promoter_gene_id(id);
+        promoters.push(promoter::Promoter {
+            gene_id: gene_id.to_string(),
+            symbol: gene_id.to_string(),
+            chrom: String::new(),
+            strand: '+',
+            start: 0,
+            end: 0,
+            seq: fa.seqs.get(id).unwrap().clone(),
+        });
+    }
+    promoters
+}
+
 #[derive(Clone, Debug)]
 pub struct ThresholdRow {
     pub motif_id: String,
@@ -200,18 +220,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     };
 
     let fa = regutrace_core::fasta::read_fasta(Path::new(&promoters_path))?;
-    let mut promoters = Vec::new();
-    for id in &fa.order {
-        promoters.push(promoter::Promoter {
-            gene_id: id.clone(),
-            symbol: id.clone(),
-            chrom: String::new(),
-            strand: '+',
-            start: 0,
-            end: 0,
-            seq: fa.seqs.get(id).unwrap().clone(),
-        });
-    }
+    let promoters = promoters_from_fasta(&fa);
     if promoters.is_empty() {
         bail!("no promoter sequences in {promoters_path}");
     }
@@ -344,5 +353,85 @@ mod tests {
             assert!((r.t - 1e-12 / (2.0 * 32.0)).abs() < 1e-18);
             assert_eq!(r.k, 1);
         }
+    }
+
+    #[test]
+    fn scan_header_fasta_round_trips_through_thresholds() {
+        // Producer: the exact scan --promoters-out writer.
+        let dir = std::env::temp_dir().join(format!(
+            "regutrace-thresholds-roundtrip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("promoters.fa");
+        let promoters = vec![
+            promoter::Promoter {
+                gene_id: "G1".into(),
+                symbol: "G1".into(),
+                chrom: "Chr1".into(),
+                strand: '+',
+                start: 101,
+                end: 160,
+                seq: b"ACGTTGCAAACTGATCCGGTTAACGTACGTAGGCTTAACACGTTGCAAACTGATCCGGTTA".to_vec(),
+            },
+            promoter::Promoter {
+                gene_id: "G2".into(),
+                symbol: "G2".into(),
+                chrom: "Chr2".into(),
+                strand: '-',
+                start: 201,
+                end: 260,
+                seq: b"TTTTAAAACCCCGGGGACGTACGTACGTAAAATTTTGGCCACGTTGCAAACTGATCCGGTTA".to_vec(),
+            },
+        ];
+        promoter::write_fasta(&fasta, &promoters).unwrap();
+        let text = std::fs::read_to_string(&fasta).unwrap();
+        assert!(text.starts_with(">G1|Chr1:101-160(+)"), "{text}");
+        assert!(text.contains(">G2|Chr2:201-260(-)"), "{text}");
+
+        // Consumer: read_fasta + the gene-ID projection used by thresholds.
+        let fa = regutrace_core::fasta::read_fasta(&fasta).unwrap();
+        let read = promoters_from_fasta(&fa);
+        let ids: Vec<&str> = read.iter().map(|p| p.gene_id.as_str()).collect();
+        assert_eq!(ids, vec!["G1", "G2"]);
+
+        // End-to-end: run thresholds directly on the scan-format FASTA.
+        let motifs = dir.join("motifs.jaspar");
+        std::fs::write(
+            &motifs,
+            ">M1 TEST\nA [ 10 0 0 0 ]\nC [ 0 10 0 0 ]\nG [ 0 0 10 0 ]\nT [ 0 0 0 10 ]\n",
+        )
+        .unwrap();
+        let out = dir.join("motif_thresholds.tsv");
+        let args = vec![
+            "--promoters".to_owned(),
+            fasta.to_string_lossy().into_owned(),
+            "--motifs".to_owned(),
+            motifs.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            out.to_string_lossy().into_owned(),
+            "--background-mode".to_owned(),
+            "uniform".to_owned(),
+            "--one-strand".to_owned(),
+            "--pvalue-grid".to_owned(),
+            "1e-4".to_owned(),
+            "--k-grid".to_owned(),
+            "1".to_owned(),
+            "--alpha".to_owned(),
+            "0.5".to_owned(),
+            "--decoy-multiplier".to_owned(),
+            "1".to_owned(),
+            "--threads".to_owned(),
+            "1".to_owned(),
+        ];
+        run(&args).unwrap();
+        let result = std::fs::read_to_string(&out).unwrap();
+        assert!(result.starts_with("motif_id\tt\tk\t"), "{result}");
+        assert!(result.lines().any(|line| line.starts_with("M1\t")), "{result}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

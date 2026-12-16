@@ -13,6 +13,20 @@ pub struct Fasta {
     pub order: Vec<String>,
 }
 
+/// Extract the gene ID from a promoter FASTA record identifier.
+///
+/// `regutrace scan --promoters-out` writes headers in the form
+/// `>gene|chrom:start-end(strand)` so the genomic window is preserved. A
+/// consumer that only needs the gene ID (for example `regutrace thresholds`)
+/// must use this helper instead of treating the whole header as the gene ID.
+/// Plain gene-ID headers are returned unchanged.
+pub fn promoter_gene_id(record_id: &str) -> &str {
+    record_id
+        .split_once('|')
+        .map(|(gene, _)| gene)
+        .unwrap_or(record_id)
+}
+
 pub fn open_reader(path: &Path) -> Result<Box<dyn Read>> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut magic = [0u8; 2];
@@ -230,5 +244,16 @@ mod tests {
         let fa = read_fasta(&path).unwrap();
         assert_eq!(fa.seq("Chr1").unwrap().as_slice(), b"ACGT");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn promoter_gene_id_round_trips_scan_headers() {
+        // Exact header layout produced by scan --promoters-out.
+        let header = "BnaA01g00050D|BnaA01_random:1234-1833(+)";
+        assert_eq!(promoter_gene_id(header), "BnaA01g00050D");
+        // Gene-ID-only FASTA survives unchanged.
+        assert_eq!(promoter_gene_id("BnaA01g00050D"), "BnaA01g00050D");
+        // A pipe inside the gene ID would be ambiguous; the first field wins.
+        assert_eq!(promoter_gene_id("gene|chr1:1-10(-)"), "gene");
     }
 }

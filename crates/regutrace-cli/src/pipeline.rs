@@ -42,6 +42,11 @@ struct Manifest {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 struct Defaults {
     promoter_len: Option<usize>,
+    /// Downstream bp (includes TSS). A pack only overrides the promoter window
+    /// when it declares BOTH promoter_len and downstream; a legacy pack that
+    /// only sets promoter_len is ignored so the built-in TSS -500/+100 default
+    /// applies. Explicit CLI flags always win.
+    downstream: Option<usize>,
     pvalue: Option<f64>,
     gene_biotype: Option<String>,
 }
@@ -307,11 +312,57 @@ fn output_paths(out_dir: &Path) -> BTreeMap<&'static str, PathBuf> {
         ("motif_testability", "motif-testability.tsv"),
         ("promoter_summary", "promoter-summary.tsv"),
         ("scan_manifest", "scan-manifest.json"),
+        ("motif_thresholds", "motif_thresholds.tsv"),
+        ("thresholds_motifs", "thresholds-motifs.jaspar"),
         ("pipeline_report", "pipeline-report.json"),
     ]
     .into_iter()
     .map(|(key, name)| (key, out_dir.join(name)))
     .collect()
+}
+
+/// Resolve the promoter window with the Phase 1 default TSS -500/+100.
+///
+/// Precedence: explicit CLI (`--promoter-len`, `--downstream`) > a complete
+/// pack window declaration (`defaults.promoter_len` AND `defaults.downstream`)
+/// > built-in 500 / 100. A legacy pack manifest that only declares
+/// `defaults.promoter_len` (for example 1000) does not override the built-in
+/// window; this keeps the dashboard/CLI default at 500+100 without editing
+/// shared reference-pack files. Returns `(upstream, downstream, source)`.
+fn resolve_promoter_window(
+    opts: &HashMap<String, String>,
+    defaults: &Defaults,
+) -> Result<(usize, usize, &'static str)> {
+    let cli_len = opts
+        .get("--promoter-len")
+        .map(|value| value.parse::<usize>().context("invalid --promoter-len"))
+        .transpose()?;
+    let cli_down = opts
+        .get("--downstream")
+        .map(|value| value.parse::<usize>().context("invalid --downstream"))
+        .transpose()?;
+    let pack_window = match (defaults.promoter_len, defaults.downstream) {
+        (Some(len), Some(down)) => Some((len, down)),
+        _ => None,
+    };
+    let source = if cli_len.is_some() || cli_down.is_some() {
+        "cli"
+    } else if pack_window.is_some() {
+        "pack_defaults"
+    } else {
+        "default_500_100"
+    };
+    let (mut len, mut down) = pack_window.unwrap_or((500, 100));
+    if let Some(v) = cli_len {
+        len = v;
+    }
+    if let Some(v) = cli_down {
+        down = v;
+    }
+    if len == 0 {
+        bail!("--promoter-len must be > 0");
+    }
+    Ok((len, down, source))
 }
 
 
@@ -460,6 +511,41 @@ const PIPELINE_FLAGS: &[&str] = &[
     "--sites-only",
 ];
 
+/// Write the subset of the pack motif library (JASPAR text, plain or gzip)
+/// whose motif IDs were actually scanned, preserving source order. Thresholds
+/// only need the scanned motifs; calibrating the whole pack would waste time
+/// and could widen the thresholds file beyond the selected mapping.
+fn write_motif_subset(source: &Path, ids: &BTreeSet<String>, out: &Path) -> Result<usize> {
+    use std::io::Read as _;
+    let mut reader = BufReader::new(fasta::open_reader(source)?);
+    let mut text = String::new();
+    reader.read_to_string(&mut text)?;
+    let mut records: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.starts_with('>') && !current.is_empty() {
+            records.push(std::mem::take(&mut current));
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+    let mut kept = 0usize;
+    let mut w = BufWriter::new(File::create(out).with_context(|| format!("create {}", out.display()))?);
+    for record in &records {
+        let header = record.strip_prefix('>').unwrap_or(record);
+        let id = header.split_whitespace().next().unwrap_or("");
+        if ids.contains(id) {
+            w.write_all(record.as_bytes())?;
+            kept += 1;
+        }
+    }
+    w.flush()?;
+    Ok(kept)
+}
+
 pub(super) fn run(args: &[String]) -> Result<()> {
     let opts = parse_options_with_flags(args, PIPELINE_FLAGS)?;
     for key in opts.keys() {
@@ -477,6 +563,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 | "--phase3-artifacts"
                 | "--promoter-len"
                 | "--downstream"
+                | "--thresholds-alpha"
                 | "--pvalue"
                 | "--background"
                 | "--background-mode"
@@ -514,14 +601,15 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         bail!("--mapping-mode must be strict, balanced or exploratory");
     }
     let pack = load_pack(&pack_dir)?;
-    let promoter_len = opts
-        .get("--promoter-len")
-        .map(|value| value.parse::<usize>().context("invalid --promoter-len"))
+    let (promoter_len, downstream_len, promoter_window_source) =
+        resolve_promoter_window(&opts, &pack.manifest.defaults)?;
+    let thresholds_alpha = opts
+        .get("--thresholds-alpha")
+        .map(|value| value.parse::<f64>().context("invalid --thresholds-alpha"))
         .transpose()?
-        .or(pack.manifest.defaults.promoter_len)
-        .unwrap_or(1000);
-    if promoter_len == 0 {
-        bail!("--promoter-len must be > 0");
+        .unwrap_or(0.05);
+    if !(thresholds_alpha > 0.0 && thresholds_alpha < 1.0) {
+        bail!("--thresholds-alpha must be in (0, 1)");
     }
     let pvalue = opts
         .get("--pvalue")
@@ -818,9 +906,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if sites_only {
         args.push("--sites-only".to_owned());
     }
-    if let Some(downstream) = opts.get("--downstream") {
-        args.extend(["--downstream".to_owned(), downstream.clone()]);
-    }
+    // Always forward the resolved window: downstream is part of the scan
+    // provenance and must not be silently dropped when it is the 100 bp default.
+    args.extend(["--downstream".to_owned(), downstream_len.to_string()]);
     if let Some(biotype) = &gene_biotype {
         args.extend(["--gene-biotype".to_owned(), biotype.clone()]);
         if gene_biotype_from_pack {
@@ -868,6 +956,87 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let gene_biotype_status =
         gene_biotype_status(&gene_biotype, gene_biotype_from_pack, &scan_report);
+
+    // 3b. Per-motif decoy thresholds on the motifs that were actually scanned
+    // (default alpha=0.05). The scan promoter FASTA uses
+    // `>gene|chrom:start-end(strand)` headers; thresholds reduces them to gene
+    // IDs, so no second FASTA is needed. This stage is not optional and must
+    // not silently fall back to a fixed p-value: a failure aborts the pipeline.
+    report_pipeline_stage(
+        &outputs["progress"],
+        "thresholds",
+        "calibrating per-motif decoy thresholds",
+    )?;
+    let threshold_motif_ids: BTreeSet<String> =
+        actual_map.iter().map(|mapping| mapping.motif_id.clone()).collect();
+    let subset = write_motif_subset(
+        pack.path("motifs"),
+        &threshold_motif_ids,
+        &outputs["thresholds_motifs"],
+    )
+    .context("write scanned motif subset for thresholds")?;
+    if subset != threshold_motif_ids.len() {
+        bail!(
+            "{} scanned motif(s) are missing from the pack motif library; cannot calibrate per-motif thresholds",
+            threshold_motif_ids.len() - subset
+        );
+    }
+    let threshold_pvalue_grid = ["1e-4", "1e-5", "1e-6"];
+    let threshold_k_grid = ["1", "2"];
+    let threshold_decoy_multiplier = 20usize;
+    let threshold_seed = 1u64;
+    if threshold_motif_ids.is_empty() {
+        std::fs::write(
+            &outputs["motif_thresholds"],
+            "motif_id\tt\tk\tE_gene\tn_decoy_genes\tstatus\tic_total\n",
+        )
+        .with_context(|| format!("write {}", outputs["motif_thresholds"].display()))?;
+    } else {
+        let mut targs = vec![
+            "--promoters".to_owned(),
+            outputs["promoters"].to_string_lossy().into_owned(),
+            "--motifs".to_owned(),
+            outputs["thresholds_motifs"].to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            outputs["motif_thresholds"].to_string_lossy().into_owned(),
+            "--alpha".to_owned(),
+            thresholds_alpha.to_string(),
+            "--pvalue-grid".to_owned(),
+            threshold_pvalue_grid.join(","),
+            "--k-grid".to_owned(),
+            threshold_k_grid.join(","),
+            "--decoy-multiplier".to_owned(),
+            threshold_decoy_multiplier.to_string(),
+            "--seed".to_owned(),
+            threshold_seed.to_string(),
+        ];
+        if background_mode == "uniform" {
+            targs.extend([
+                "--background".to_owned(),
+                format!(
+                    "{},{},{},{}",
+                    effective_background[0],
+                    effective_background[1],
+                    effective_background[2],
+                    effective_background[3]
+                ),
+            ]);
+        } else {
+            targs.extend(["--background-mode".to_owned(), background_mode.clone()]);
+        }
+        if let Some(threads) = threads {
+            targs.extend(["--threads".to_owned(), threads.to_string()]);
+        }
+        thresholds::run(&targs).context("per-motif decoy threshold calibration failed")?;
+    }
+    let threshold_rows = read_tsv_rows(&outputs["motif_thresholds"])
+        .with_context(|| format!("read {}", outputs["motif_thresholds"].display()))?;
+    let mut threshold_status_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &threshold_rows {
+        let status = row.get("status").cloned().unwrap_or_else(|| "unknown".into());
+        *threshold_status_counts.entry(status).or_insert(0) += 1;
+    }
+    let threshold_sha256 = sha256_file(&outputs["motif_thresholds"])?;
 
     // 4. SQLite evidence database in the hits/pairs schema used by prior.
     // Site-only jobs intentionally keep evidence empty and use the site table;
@@ -1063,9 +1232,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         },
         "parameters": {
             "promoter_len": promoter_len,
+            "downstream": downstream_len,
+            "promoter_window_source": promoter_window_source,
             "pvalue": pvalue,
             "background": effective_background,
             "background_mode": background_mode,
+            "thresholds_alpha": thresholds_alpha,
             "exact_pwm_reuse": reuse_exact_pwm,
             "phase3_artifacts": phase3_artifacts,
             "include_single_domain_fallback": include_fallback,
@@ -1182,6 +1354,46 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 "min_pvalue_by_motif": &min_pvalue_by_motif,
             },
         },
+        "promoter_window": {
+            "upstream": promoter_len,
+            "downstream": downstream_len,
+            "total": promoter_len + downstream_len,
+            "source": promoter_window_source,
+        },
+        "thresholds": {
+            "enabled": !threshold_motif_ids.is_empty(),
+            "alpha": thresholds_alpha,
+            "file": outputs["motif_thresholds"].display().to_string(),
+            "sha256": threshold_sha256,
+            "rows": threshold_rows.len(),
+            "scanned_motifs": threshold_motif_ids.len(),
+            "status_counts": threshold_status_counts,
+            "pvalue_grid": threshold_pvalue_grid,
+            "k_grid": threshold_k_grid,
+            "decoy_multiplier": threshold_decoy_multiplier,
+            "seed": threshold_seed,
+            "background_mode": background_mode,
+            "note": "per-motif decoy thresholds are calibrated on the scanned motifs only, on the same promoter FASTA/background as the scan; fixed-p fallback is not used (failures abort the pipeline)",
+        },
+        // Parameters and artifact paths a downstream `background` call needs so
+        // the promoter window and calibrated thresholds are never lost.
+        "background_parameters": {
+            "promoter_upstream": promoter_len,
+            "promoter_downstream": downstream_len,
+            "thresholds_file": outputs["motif_thresholds"].display().to_string(),
+            "thresholds_alpha": thresholds_alpha,
+            "pvalue": pvalue,
+            "background_mode": background_mode,
+            "background": effective_background,
+            "tf_genes": outputs["tf_genes"].display().to_string(),
+            "tf_map": outputs["tf_map"].display().to_string(),
+            "sites": outputs["sites"].display().to_string(),
+            "testability": outputs["motif_testability"].display().to_string(),
+            "promoter_summary": outputs["promoter_summary"].display().to_string(),
+            "scan_manifest": outputs["scan_manifest"].display().to_string(),
+            "motifs": pack.path("motifs").display().to_string(),
+            "phase3_artifacts_enabled": used_phase3_scan,
+        },
         "outputs": outputs,
     });
     fs::write(
@@ -1270,6 +1482,13 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 .join(", ")
         );
     }
+    println!(
+        "thresholds: {} row(s) for {} scanned motif(s), alpha={}, status={:?}",
+        threshold_rows.len(),
+        threshold_motif_ids.len(),
+        thresholds_alpha,
+        threshold_status_counts
+    );
     println!("outputs: {}", out_dir.display());
     Ok(())
 }
@@ -1467,6 +1686,77 @@ mod tests {
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.contains("\tstrict_rbh"), "{text}");
         assert!(text.contains("dbd_calibrated"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promoter_window_defaults_to_500_100_and_ignores_legacy_single_field_pack() {
+        let opts = HashMap::new();
+        // Current pack manifest only declares defaults.promoter_len=1000.
+        let legacy = Defaults {
+            promoter_len: Some(1000),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_promoter_window(&opts, &legacy).unwrap(),
+            (500, 100, "default_500_100")
+        );
+        // A pack must declare BOTH fields to override the built-in window.
+        let complete = Defaults {
+            promoter_len: Some(800),
+            downstream: Some(50),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_promoter_window(&opts, &complete).unwrap(),
+            (800, 50, "pack_defaults")
+        );
+        // Explicit CLI overrides win, individually or together.
+        let mut cli = HashMap::new();
+        cli.insert("--promoter-len".to_string(), "1000".to_string());
+        assert_eq!(
+            resolve_promoter_window(&cli, &legacy).unwrap(),
+            (1000, 100, "cli")
+        );
+        assert_eq!(
+            resolve_promoter_window(&cli, &complete).unwrap(),
+            (1000, 50, "cli")
+        );
+        let mut cli = HashMap::new();
+        cli.insert("--downstream".to_string(), "0".to_string());
+        assert_eq!(
+            resolve_promoter_window(&cli, &complete).unwrap(),
+            (800, 0, "cli")
+        );
+        assert_eq!(
+            resolve_promoter_window(&cli, &legacy).unwrap(),
+            (500, 0, "cli")
+        );
+        let mut bad = HashMap::new();
+        bad.insert("--promoter-len".to_string(), "0".to_string());
+        assert!(resolve_promoter_window(&bad, &legacy).is_err());
+    }
+
+    #[test]
+    fn motif_subset_writer_keeps_only_scanned_ids_in_source_order() {
+        let dir = temp_dir("motif-subset");
+        let source = dir.join("motifs.jaspar");
+        std::fs::write(
+            &source,
+            ">M2 SECOND\nA [ 10 0 ]\nC [ 0 10 ]\nG [ 0 0 ]\nT [ 0 0 ]\n\
+             >M1 FIRST\nA [ 1 0 ]\nC [ 0 1 ]\nG [ 0 0 ]\nT [ 0 0 ]\n\
+             >M3 THIRD\nA [ 0 1 ]\nC [ 1 0 ]\nG [ 0 0 ]\nT [ 0 0 ]\n",
+        )
+        .unwrap();
+        let ids: BTreeSet<String> = ["M1", "M2"].iter().map(|s| s.to_string()).collect();
+        let out = dir.join("subset.jaspar");
+        let kept = write_motif_subset(&source, &ids, &out).unwrap();
+        assert_eq!(kept, 2);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.starts_with(">M2 SECOND"), "{text}");
+        assert!(text.contains(">M1 FIRST"), "{text}");
+        assert!(!text.contains(">M3"), "{text}");
+        assert!(text.find(">M2").unwrap() < text.find(">M1").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

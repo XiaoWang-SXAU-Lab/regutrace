@@ -139,7 +139,8 @@ Fetch a minimal Arabidopsis data pack (genome/GFF/protein + JASPAR plant PFMs):
 bash scripts/fetch-data.sh
 ```
 
-Scan promoters (1 kb upstream) with an optional TF→motif map:
+Scan promoters with the default TSS −500/+100 window (`--promoter-len 500
+--downstream 100`; both are still overridable) and an optional TF→motif map:
 
 ```bash
 regutrace scan \
@@ -147,7 +148,7 @@ regutrace scan \
   --gff data/Arabidopsis_thaliana.TAIR10.60.gff3.gz \
   --motifs data/JASPAR2024_CORE_plants_non-redundant_pfms_jaspar.txt \
   --tf-map tf_map.tsv \
-  --promoter-len 1000 --pvalue 1e-4 \
+  --promoter-len 500 --downstream 100 --pvalue 1e-4 \
   --out evidence.tsv
 ```
 
@@ -350,6 +351,17 @@ is implied by an explicit `--background`. See
 The pipeline accepts `--reuse-exact-pwm`, `--phase3-artifacts`,
 `--scan-cache <dir>` and
 `--background-mode empirical|empirical_markov1|uniform` (empirical by default).
+Its default promoter window is TSS −500/+100 (`--promoter-len 500
+--downstream 100`), and it always runs per-motif decoy thresholds on the
+motifs that were actually scanned (`--thresholds-alpha`, default 0.05),
+writing `motif_thresholds.tsv` plus `thresholds-motifs.jaspar` into
+`--out-dir`. Threshold failures abort the pipeline; there is no silent fixed-p
+fallback. The scan promoter FASTA (`>gene|chrom:start-end(strand)`) is read by
+`thresholds` directly: headers are reduced to the gene ID, so no second
+gene-ID-only FASTA is required. `pipeline-report.json` records
+`promoter_window` and a `background_parameters` block (window, thresholds file,
+pvalue, background mode and all background input artifact paths) so the
+calibrated window/thresholds cannot be lost between stages.
 
 Exploratory motif enrichment over user GMTs is available:
 
@@ -416,6 +428,10 @@ animal rules/HMMs with JASPAR insect motifs; its known-target validation uses
 Hsf/MA1458.2. Use `--include-single-domain-fallback` to scan mappings
 marked `single_domain_fallback`; default scan behavior is full-architecture only.
 `--promoter-len`, `--downstream` and `--pvalue` override the pack defaults.
+For the promoter window, a pack only supplies a default when its manifest
+declares **both** `defaults.promoter_len` and `defaults.downstream`; a legacy
+pack that only carries `defaults.promoter_len` (for example 1000) is ignored so
+the built-in TSS −500/+100 default applies. Explicit CLI flags always win.
 `--gene-biotype <value>` limits scanning to GFF `gene_biotype` features; a pack
 can set this default in `manifest.defaults.gene_biotype`. This is important for
 annotations such as RefSeq C. elegans, where the raw GFF produces many inferred
@@ -510,8 +526,10 @@ retained/excluded counts; a map containing only fallback rows fails both
 `validate` and `scan` with `TFMAP_ALL_FALLBACK_FILTERED` unless the flag is
 supplied.
 
-Add `--downstream 100` to include 100 bp past the TSS; PlantRegMap uses
-TSS −500/+100, i.e. `--promoter-len 500 --downstream 100`.
+The default promoter window is PlantRegMap-style TSS −500/+100:
+`--promoter-len 500 --downstream 100` (the downstream count includes the TSS
+base). `--promoter-len` and `--downstream` override it; `--downstream 0`
+restores the historical upstream-only window.
 
 Or scan a promoter FASTA directly (useful for benchmarks/other tools):
 
@@ -667,6 +685,72 @@ require a separate transfer policy.
 
 `regutrace background --min-sites 2` removes motif-target associations supported by fewer than two sites of the same motif before building `pairs` and catalogue counts. Admission applies to the normalized layer used by all/best/reps queries. `meta.target_admission` records the threshold and counting mode. The CLI default remains `--min-sites 1`; dashboard background downloads default to 2 and use `--site-count independent`, matching the non-overlapping per-motif site filter in the target UI. Opposite strands at one position count once. This support gate is not biological validation. Full background exports retain independent counting at threshold 1. All remain level D computational candidates.
 
+### Final TF–target relations (`regutrace relations`)
+
+`regutrace relations --db background_best08_alpha005.db --out-dir relations/
+[--thresholds motif_thresholds.tsv] --promoter-upstream 500
+--promoter-downstream 100 --alpha 0.05 --pack-version <label> [--full]` is the
+single finalize step for the default prior. It opens the schema-v3 background
+DB read-only and writes:
+
+- `tf_target_relations.tsv` — default layer: strict mapping only,
+  representative cluster members only, `target_fraction <= 0.02`, per-TF cap
+  2,000 by `best_p ASC, n_sites DESC, target_id ASC`;
+- `tf_target_relations.extended.tsv` — explicit extended layer:
+  `target_fraction <= 0.10`, same strict/representative/cap rules (includes
+  broad TFs; no global `n_sites>=2` filter, so k=1 motifs with one-site targets
+  remain here);
+- `tf_catalogue.tsv` — all 6,028 catalogue TFs with `motif_status`,
+  `identification_status`, `target_count`, `target_fraction`, `broad`,
+  `overbroad`, `cluster_id`, `is_representative`, `in_default`, `in_extended`,
+  `in_full` and one `excluded_reason`
+  (`overbroad`, `broad`, `cluster_nonrepresentative`, `no_target`, `no_motif`,
+  `ambiguous`, `tied`; empty for default members);
+- `tf_target_relations.full.tsv` — only with `--full`: raw pairs (411 TFs /
+  1,030,168 pairs), broad/overbroad/cluster members kept, uncapped, audit only;
+- `manifest.json` — declared window (`promoter_upstream_bp` /
+  `promoter_downstream_bp`), alpha, policy, `--pack-version` label (the
+  background DB does not carry one; omitted → `null`/`unknown`), motif-library
+  hashes, rules
+  version, cap, ordering, target-fraction denominator, counts, excluded
+  breakdown, validation counters, warnings and SHA-256/bytes of every output;
+- `tf_target_relations.db` — SQLite with `tf_target_relations`,
+  `tf_target_relations_extended`, optional `tf_target_relations_full`,
+  `tf_catalogue`, `promoter` (the 101,040 scanned gene IDs, so
+  `module-prior` enrichment keeps its universe) and `meta`
+  (`schema_version = regutrace-tf-target-relations-v1`).
+
+The 26 relation columns are exactly
+`tf_id, tf_symbol, family, target_id, target_symbol, motif_id, motif_name,
+evidence_level, mapping_status, mapping_tier, n_sites, n_supporting_motifs,
+best_p, best_score, motif_threshold_t, site_tier, confidence_label,
+stat_weight, target_rank, truncated, n_targets_before_cap, target_fraction,
+broad, cluster_id, is_representative, method_version`. Booleans are `1/0` in
+TSV and INTEGER in SQLite; `target_fraction` is a 0–1 fraction using
+`COUNT(*) FROM promoter` as denominator. `mapping_status` is normalized to
+`strict_rbh` (empty `tf_motif.mapping_status` +
+`mapping_method=reciprocal_protein_similarity` is strict) and tied candidates
+are excluded. `mapping_tier`: strict_rbh=high, calibrated=medium,
+exploratory=low. `site_tier`: `best_p <= t/100` high else medium.
+`confidence_label = min(mapping_tier, site_tier)`;
+`stat_weight = clamp(log10(t/best_p), 0, 4)`. `n_sites` is the strongest
+supporting motif's independent site count; `n_supporting_motifs` counts all
+selected motifs supporting the TF–target. `t` is the per-motif decoy threshold;
+the thresholds TSV has no alpha column, so `--alpha` (default 0.05) is recorded
+from the CLI and must match the thresholds run. Every selected motif must have
+a threshold row or finalize fails (no fixed-p fallback).
+
+The current 500+100 α=0.05 data yields default **260 TFs / 237,311 pairs**
+(high 7,204, medium 230,107; 2 capped TFs), extended **365 / 447,311**
+(107 capped) and full **411 / 1,030,168**; the catalogue records 21 overbroad,
+105 broad, 25 cluster non-representative, 56 no-target, 5,301 no-motif, 191
+ambiguous and 69 tied TFs (plus 260 in default). The source DB's stale
+`meta.promoter_upstream_bp/downstream_bp` (1000/0) is not rewritten; the
+finalize window is recorded in `manifest.json`/SQLite with a warning and the
+raw DB is left byte-identical. `validate-db --db tf_target_relations.db`
+recognizes this schema and re-checks layer invariants, catalogue membership and
+manifest counts.
+
 ### Module candidate TF analysis
 
-`regutrace module-prior --db background.db --targets module-genes.txt --universe network-genes.txt --out candidates.json` runs read-only candidate enrichment. The eligible universe is network genes intersected with the DB scanned promoters; unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. The result includes mapping statuses, exact selected-PWM signature groups, support provenance and raw coverage. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.
+`regutrace module-prior --db tf_target_relations.db --targets module-genes.txt --universe network-genes.txt --out candidates.json --require-relations` runs read-only candidate enrichment over the **final default table** (`tf_target_relations`); `--include-extended` reads only `tf_target_relations_extended` and adds an explicit warning. `--require-relations` rejects a raw `pairs` DB with an actionable error; without it, legacy raw backgrounds are still readable for audit only and are labelled `prior_layer=legacy`. The eligible universe is network genes intersected with the DB scanned promoters (the final DB carries the 101,040-row `promoter` table); unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. Sidecar JSON includes `prior_layer`, `include_extended`, `layer` (window, alpha, cap, max fraction, mapping policy, rules/method version, confidence policy, denominator), `layer_counts`, `excluded` (catalogue reason counts plus `in_default`/`in_extended`), `catalogue_available`, `catalogue_tf_count`, `edges` (module-restricted relation rows sorted by `stat_weight` descending, capped at 50,000 with `edges_truncated`), provenance and warnings. Rows carry the relation fields (`confidence_label`, `stat_weight`, `n_sites`, `n_supporting_motifs`, `motif_id`, `motif_name`, `best_score`, `motif_threshold_t`, `mapping_status`, `mapping_tier`, `site_tier`, `target_fraction`, `truncated`, `n_targets_before_cap`, `broad`, `cluster_id`, `is_representative`; `excluded_reason` is omitted for included rows). The default layer never falls back to raw `pairs`. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.

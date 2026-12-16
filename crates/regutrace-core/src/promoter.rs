@@ -1,5 +1,10 @@
 //! Promoter extraction from a gene model and chromosome sequence.
 
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
 use crate::gff::GeneModel;
 
 #[derive(Clone, Debug)]
@@ -30,6 +35,35 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
             _ => b'N',
         })
         .collect()
+}
+
+/// Write promoters in the canonical `regutrace scan --promoters-out` format.
+///
+/// Records with genomic coordinates use `>gene|chrom:start-end(strand)` (the
+/// scan FASTA header round-trip contract); promoters without coordinates fall
+/// back to a bare `>gene` header. `regutrace thresholds` reads either form via
+/// [`crate::fasta::promoter_gene_id`].
+pub fn write_fasta(path: &Path, promoters: &[Promoter]) -> Result<()> {
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("create promoter FASTA {}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    for p in promoters {
+        if p.start > 0 && !p.chrom.is_empty() {
+            writeln!(
+                w,
+                ">{}|{}:{}-{}({})",
+                p.gene_id, p.chrom, p.start, p.end, p.strand
+            )?;
+        } else {
+            writeln!(w, ">{}", p.gene_id)?;
+        }
+        for chunk in p.seq.chunks(60) {
+            w.write_all(chunk)?;
+            w.write_all(b"\n")?;
+        }
+    }
+    w.flush()?;
+    Ok(())
 }
 
 /// Extract a promoter window: `upstream_len` bases upstream of the

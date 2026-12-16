@@ -3,7 +3,9 @@
 //! Example:
 //!   regutrace scan --genome genome.fa --gff annotation.gff3 \
 //!     --motifs jaspar_plants.txt --tf-map tf_map.tsv \
-//!     --promoter-len 1000 --pvalue 1e-4 --out evidence.tsv
+//!     --promoter-len 500 --downstream 100 --pvalue 1e-4 --out evidence.tsv
+
+#![recursion_limit = "256"]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -32,6 +34,7 @@ mod motif_transfer;
 mod pipeline;
 mod plant_tfs;
 mod registry;
+mod relations;
 mod scan_phase3;
 mod thresholds;
 mod trace;
@@ -102,8 +105,8 @@ impl Default for Args {
             user_list: None,
             promoters: None,
             promoters_out: None,
-            promoter_len: 1000,
-            downstream_len: 0,
+            promoter_len: 500,
+            downstream_len: 100,
             pvalue: 1e-4,
             min_score: None,
             background: [0.25; 4],
@@ -145,6 +148,9 @@ USAGE:\n\
     [--policy-version <id>] [--motif-metadata <tsv>] [--promoter-upstream <bp>] \\\n\
     [--promoter-downstream <bp>] [--pvalue <p>] [--mapping-mode strict|balanced|exploratory]\n\
     [--site-count independent|overlapping (default independent)]\n\
+  regutrace relations --db <background.db> --out-dir <dir> [--thresholds <tsv>] \\\n\
+    [--promoter-upstream <bp>] [--promoter-downstream <bp>] [--alpha <a>] \\\n\
+    [--target-cap <n>] [--full] [options]\n\
   regutrace trace --tf-genes <tsv> --tf-map <tsv> --evidence <tsv> --motifs <jaspar> \\\n\
     [--reference-map <tsv>] [--pack-version <label>] [--include-single-domain-fallback] --out-dir <dir>\n\
   regutrace import --db <evidence.db> --evidence <edges.tsv>\n\
@@ -188,8 +194,8 @@ TRACE OPTIONS:\n\
   --out-dir <dir>         write tf_motif_trace, motif_ambiguity, target_candidate_ties\n\
 \n\
 SCAN OPTIONS:\n\
-  --promoter-len <bp>     upstream length (default 1000)\n\
-  --downstream <bp>       downstream window incl. TSS (default 0; PlantRegMap uses 100)\n\
+  --promoter-len <bp>     upstream length (default 500; TSS -500/+100)\n\
+  --downstream <bp>       downstream window incl. TSS (default 100; PlantRegMap style)\n\
   --tf-map <tsv>          TF–motif map (required with --tf-genes)\n\
   --include-single-domain-fallback  also scan mappings marked single_domain_fallback\n\
   --tf-genes <tsv>        identified species TF catalogue (gene_id, family, status);\n\
@@ -229,6 +235,28 @@ IDENTIFY-TFS OPTIONS:\n\
   --threads <n>           scan worker threads (default CPU cores - 1; 1 = serial)\n\
   --strict                treat warnings as failure (validate)\n\
   -h, --help              show this help\n\
+\n\
+RELATIONS OPTIONS:\n\
+  --db <background.db>    schema-v3 background DB, opened read-only and never modified\n\
+  --out-dir <dir>         write tf_target_relations.tsv, tf_target_relations.extended.tsv,\n\
+                          tf_catalogue.tsv, manifest.json and tf_target_relations.db\n\
+  --thresholds <tsv>      per-motif decoy thresholds (default: meta.target_admission.thresholds_file\n\
+                          resolved next to the background DB)\n\
+  --alpha <a>             threshold alpha recorded in manifest/SQLite (default 0.05; the\n\
+                          thresholds TSV has no alpha column, so state it explicitly if not 0.05)\n\
+  --pack-version <label>  reference-pack label recorded in manifest/SQLite (default unknown;\n\
+                          the background DB itself does not store a pack version)\n\
+  --promoter-upstream <bp> upstream window recorded in manifest/SQLite (default 500)\n\
+  --promoter-downstream <bp> downstream window recorded in manifest/SQLite (default 100)\n\
+  --target-cap <n>        per-TF target cap for default/extended (default 2000)\n\
+  --max-target-fraction <f>  default layer target_fraction limit (default 0.02)\n\
+  --extended-max-target-fraction <f>  extended layer limit (default 0.10)\n\
+  --overbroad-target-fraction <f> / --overbroad-target-count <n>  overbroad rule (defaults 0.10 / 10000)\n\
+  --full                  also emit tf_target_relations.full.tsv + tf_target_relations_full table\n\
+                          (raw pairs, broad/cluster members kept, no per-TF cap)\n\
+  --generated-at <rfc3339>  override the manifest generated_at timestamp (tests)\n\
+  Rules: strict only, representative only, default target_fraction <= 0.02, extended <= 0.10,\n\
+  per-TF cap by best_p ASC / n_sites DESC / target_id ASC; confidence/weight computed here only.\n\
 \n\
 tf-genes columns: gene_id, tf_symbol, family, identification_status, source\n\
 tf-map columns: tf_id, tf_symbol, family, motif_id (one row per TF–motif pair);\n\
@@ -632,27 +660,9 @@ fn scan_chunk(
 }
 
 fn write_promoters_fasta(path: &std::path::Path, promoters: &[promoter::Promoter]) -> Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(path)
-        .with_context(|| format!("create promoter FASTA {}", path.display()))?;
-    let mut w = std::io::BufWriter::new(file);
-    for p in promoters {
-        if p.start > 0 && !p.chrom.is_empty() {
-            writeln!(
-                w,
-                ">{}|{}:{}-{}({})",
-                p.gene_id, p.chrom, p.start, p.end, p.strand
-            )?;
-        } else {
-            writeln!(w, ">{}", p.gene_id)?;
-        }
-        for chunk in p.seq.chunks(60) {
-            w.write_all(chunk)?;
-            w.write_all(b"\n")?;
-        }
-    }
-    w.flush()?;
-    Ok(())
+    // Shared with thresholds round-trip tests so the producer/consumer header
+    // format cannot drift.
+    promoter::write_fasta(path, promoters)
 }
 
 fn report_path_from_args(raw: &[String]) -> Option<PathBuf> {
@@ -1911,6 +1921,14 @@ fn cmd_validate_db(args: &[String]) -> Result<()> {
     let db = opts.get("--db").context("missing --db")?;
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open {db}"))?;
+    // Final relations databases have their own schema and validator. Detect
+    // them before the raw hits/pairs contract so the same `validate-db`
+    // command (and the dashboard upload path) accepts both artifacts.
+    if meta_value(&conn, "schema_version")?.as_deref() == Some(relations::RELATIONS_SCHEMA) {
+        let summary = relations::validate_relations_db(&conn)?;
+        println!("valid TF-target relations database ({summary})");
+        return Ok(());
+    }
     let pairs_required = [
         "tf_id",
         "tf_symbol",
@@ -3388,6 +3406,7 @@ fn main() {
         Some("validate") => cmd_validate(&args[1..]),
         Some("pipeline") => pipeline::run(&args[1..]),
         Some("background") => background::run(&args[1..]),
+        Some("relations") => relations::run(&args[1..]),
         Some("thresholds") => thresholds::run(&args[1..]),
         Some("trace") => trace::run(&args[1..]),
         Some("import") => cmd_import(&args[1..]),
@@ -3924,6 +3943,21 @@ ACGTACGTACGT
         let args = parse_scan_args(&[]).unwrap();
         assert_eq!(args.background_mode, "empirical");
         assert!(args.uses_phase3_scan());
+    }
+
+    #[test]
+    fn scan_defaults_to_tss_minus_500_plus_100() {
+        let args = parse_scan_args(&[]).unwrap();
+        assert_eq!(args.promoter_len, 500);
+        assert_eq!(args.downstream_len, 100);
+        // Explicit overrides are still honoured.
+        let sv = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        let args = parse_scan_args(&sv(&["--promoter-len", "1000"])).unwrap();
+        assert_eq!(args.promoter_len, 1000);
+        assert_eq!(args.downstream_len, 100);
+        let args = parse_scan_args(&sv(&["--downstream", "0"])).unwrap();
+        assert_eq!(args.promoter_len, 500);
+        assert_eq!(args.downstream_len, 0);
     }
 
     #[test]
