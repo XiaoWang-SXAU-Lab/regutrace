@@ -1,5 +1,34 @@
 # News
 
+## Unreleased (2026-12-16)
+
+- **Threshold redesign T1–T6 landed:** dinucleotide-preserving decoy shuffles
+  (`decoy.rs`), per-motif decoy-calibrated `regutrace thresholds` (empirical
+  gene-level `E_gene`, independent-site `(t, k)` selection, `ic_total`),
+  `background --thresholds` gene-level admission gate, `tf_clusters` /
+  `tf_nonspecific` flag tables (rows kept for schema-v3 invariants), filtered-only
+  background export, and unified dashboard prior filtering. The scanner uses exact
+  early pruning and Rayon-parallel calibration; `d476337` shares decoy sequences across
+  motifs and skips unattainable motifs with output-identical results (verified on
+  `sub_seed1` for both alphas).
+- **Phase 7 T7 validation report:** `docs/development/phase7-t7-validation.md`.
+  On Darmor v5 (101,040 promoters, 805 motifs) best@0.8 α=0.05/0.01 yield
+  1,624,099 / 338,319 pairs; 26 / 1 TFs are flagged nonspecific; all 805 motifs select
+  `decoy` thresholds with `E_gene` max 0.048561 / 0.009952. Current canonical
+  validation is 8 accepted + 24 literature_supported + 1 unresolved; accepted recall is
+  0/8 at both alphas. A full 101,040-promoter dinucleotide-preserving shuffled control
+  matches calibrated `E_gene` almost exactly at gene level (observed/expected 1.0004 at
+  α=0.05, 1.0187 at α=0.01) but still yields 713,944 / 98,344 pairs (43.96% / 29.07%
+  of the real output). **No threshold strategy or default reference pack is declared
+  statistically validated**; per-motif E_gene is not a global FDR guarantee.
+- **Phase 7 family coverage audit and UI plan:** `docs/development/phase7-family-coverage.md`
+  (+ `.tsv`) and `docs/development/phase7-ui-refinement-plan.md`; repository/baseline
+  audit in `docs/development/phase7-repository-audit.md`. Only 467/5,837 identified
+  Darmor TFs (8.00%) have strict reciprocal motif mappings; 24 identified families have
+  no reference donor in the 615-donor legacy pack. Analysis scripts are under
+  `scripts/phase7/`; `scripts/phase5/null_shuffle.py` now accepts gzip, `--limit 0`,
+  `--min-length 0` and optional `--verify`.
+
 ## Unreleased (2026-11-28)
 
 - Added `--background-mode empirical_markov1`: a strand-symmetric **first-order

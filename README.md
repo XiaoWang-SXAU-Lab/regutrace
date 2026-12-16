@@ -23,7 +23,13 @@ donors covering multiple species. The dashboard accepts a genome, GFF3, CDS
 or protein FASTA, and a gene annotation table. ReguTrace is scoped to plant genomes; the
 bundled reference pack is for plants.
 
-See [NEWS](NEWS.md) for changes and HF1 coverage.
+See [NEWS](NEWS.md) for changes and HF1 coverage. Phase 7 audits — Darmor T7
+validation, plant family mapping coverage and the UI refinement plan — are in
+[docs/development/phase7-t7-validation.md](docs/development/phase7-t7-validation.md),
+[docs/development/phase7-family-coverage.md](docs/development/phase7-family-coverage.md)
+and [docs/development/phase7-ui-refinement-plan.md](docs/development/phase7-ui-refinement-plan.md).
+No threshold strategy or reference pack is declared statistically validated by those
+audits; predictions remain level D candidates.
 
 ## Technical roadmap
 
