@@ -16,6 +16,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use regutrace_core::decoy;
 use regutrace_core::promoter;
 use regutrace_core::threshold;
@@ -104,45 +105,45 @@ pub fn calibrate(
     if max_t <= 0.0 {
         bail!("pvalue grid must contain positive values");
     }
-    let mut rows = Vec::with_capacity(pwms.len());
-    for pwm in pwms {
-        let scanner = scanner_for(pwm, background);
-        let mut per_decoy: Vec<Vec<Site>> = Vec::with_capacity(promoters.len() * decoy_multiplier);
-        for (pi, p) in promoters.iter().enumerate() {
-            for rep in 0..decoy_multiplier {
-                let seq = decoy::dinucleotide_shuffle(&p.seq, mix_seed(seed, pi, rep));
-                let hits = scanner.scan(&seq, max_t, min_score, both_strands);
-                let mut sites = Vec::with_capacity(hits.len());
-                for h in hits {
-                    sites.push(Site::new(h.start as i64, h.end as i64, h.p_value)?);
+    pwms.par_iter()
+        .map(|pwm| {
+            let scanner = scanner_for(pwm, background);
+            let mut per_decoy: Vec<Vec<Site>> = Vec::with_capacity(promoters.len() * decoy_multiplier);
+            for (pi, p) in promoters.iter().enumerate() {
+                for rep in 0..decoy_multiplier {
+                    let seq = decoy::dinucleotide_shuffle(&p.seq, mix_seed(seed, pi, rep));
+                    let hits = scanner.scan(&seq, max_t, min_score, both_strands);
+                    let mut sites = Vec::with_capacity(hits.len());
+                    for h in hits {
+                        sites.push(Site::new(h.start as i64, h.end as i64, h.p_value)?);
+                    }
+                    per_decoy.push(sites);
                 }
-                per_decoy.push(sites);
             }
-        }
-        let n_decoy_genes = per_decoy.len();
-        let choice: Option<ThresholdChoice> = threshold::select_threshold_sites(
-            &per_decoy, grid_t, grid_k, alpha, promoter_len,
-        )?;
-        let (t, k, e, status) = match choice {
-            Some(c) if c.fallback => (c.t, c.k, c.e, "fallback".to_string()),
-            Some(c) => (c.t, c.k, c.e, "decoy".to_string()),
-            None => {
-                let c = threshold::analytic_fallback(alpha, promoter_len)?;
-                (c.t, c.k, c.e, "fallback".to_string())
-            }
-        };
-        let ic_total = threshold::pwm_information_content(&pwm.matrix)?;
-        rows.push(ThresholdRow {
-            motif_id: pwm.id.clone(),
-            t,
-            k,
-            e,
-            n_decoy_genes,
-            status,
-            ic_total,
-        });
-    }
-    Ok(rows)
+            let n_decoy_genes = per_decoy.len();
+            let choice: Option<ThresholdChoice> = threshold::select_threshold_sites(
+                &per_decoy, grid_t, grid_k, alpha, promoter_len,
+            )?;
+            let (t, k, e, status) = match choice {
+                Some(c) if c.fallback => (c.t, c.k, c.e, "fallback".to_string()),
+                Some(c) => (c.t, c.k, c.e, "decoy".to_string()),
+                None => {
+                    let c = threshold::analytic_fallback(alpha, promoter_len)?;
+                    (c.t, c.k, c.e, "fallback".to_string())
+                }
+            };
+            let ic_total = threshold::pwm_information_content(&pwm.matrix)?;
+            Ok(ThresholdRow {
+                motif_id: pwm.id.clone(),
+                t,
+                k,
+                e,
+                n_decoy_genes,
+                status,
+                ic_total,
+            })
+        })
+        .collect()
 }
 
 fn write_rows(path: &Path, rows: &[ThresholdRow]) -> Result<()> {
@@ -226,21 +227,32 @@ pub fn run(raw: &[String]) -> Result<()> {
     args.min_score = min_score;
     args.pvalue = grid_t.iter().copied().fold(0.0_f64, f64::max);
 
+    let threads: usize = match get("--threads") {
+        Some(v) => v.parse().context("invalid --threads")?,
+        None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+    };
+    if threads == 0 {
+        bail!("--threads must be >= 1");
+    }
+
     let background = background_model(&args, &promoters)?;
     let pwms = regutrace_core::pwm::read_jaspar(Path::new(&motifs_path))?;
-    let rows = calibrate(
-        &promoters,
-        &pwms,
-        &background,
-        &grid_t,
-        &grid_k,
-        alpha,
-        decoy_multiplier,
-        seed,
-        args.both_strands,
-        min_score,
-        promoter_len,
-    )?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+    let rows = pool.install(|| {
+        calibrate(
+            &promoters,
+            &pwms,
+            &background,
+            &grid_t,
+            &grid_k,
+            alpha,
+            decoy_multiplier,
+            seed,
+            args.both_strands,
+            min_score,
+            promoter_len,
+        )
+    })?;
     write_rows(Path::new(&out_path), &rows)?;
     Ok(())
 }
