@@ -1,8 +1,10 @@
 # Phase 1: default TF–target relations (2026-12-17)
 
 Branch `explore/pfam-pack`; implementation on top of `83acd10` (phase7 freeze).
-Local repo only: no push/merge/branch switch. Dashboard repo untouched by this
-phase; its Phase 2 reader consumes the final DB + `module-prior` sidecar.
+Commits were made locally without merge/branch switch; on 2026-12-17 the user
+authorized pushing to the cloud for office handoff (`explore/pfam-pack`, the
+frozen `main`, and tag `regutrace-phase7-freeze`). Dashboard repo was untouched
+by this phase; its Phase 2 reader consumes the final DB + `module-prior` sidecar.
 
 ## Delivered
 
