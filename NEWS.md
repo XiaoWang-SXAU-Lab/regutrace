@@ -16,7 +16,10 @@
   1,624,099 / 338,319 pairs; 26 / 1 TFs are flagged nonspecific; all 805 motifs select
   `decoy` thresholds with `E_gene` max 0.048561 / 0.009952. Current canonical
   validation is 8 accepted + 24 literature_supported + 1 unresolved; accepted recall is
-  0/8 at both alphas. A full 101,040-promoter dinucleotide-preserving shuffled control
+  0/8 at both alphas. The separate 280-pair ATRM keyword-candidate layer (274 with
+  projected orthologs, not accepted validation) gives 39/274 (best@0.8 α=.05),
+  19/274 (α=.01), 42/274 (test α=.05), 20/274 (test α=.01), and 84/274 with fixed
+  best@0.8 policy k=1. A full 101,040-promoter dinucleotide-preserving shuffled control
   matches calibrated `E_gene` almost exactly at gene level (observed/expected 1.0004 at
   α=0.05, 1.0187 at α=0.01) but still yields 713,944 / 98,344 pairs (43.96% / 29.07%
   of the real output). **No threshold strategy or default reference pack is declared

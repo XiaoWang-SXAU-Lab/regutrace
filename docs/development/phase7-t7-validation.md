@@ -28,9 +28,10 @@ declared statistically validated** (see §7–§8).
 (33 rows); five previously accepted rows were explicitly downgraded on 2026-12-16
 because their evidence came from an AI first reading / paralog evidence. This report
 uses the current canonical file and does **not** relabel downgraded rows as accepted.
-`VALIDATION-SET-ATH-v1-ATRM-keyword-candidates.tsv` (280 keyword candidates) is an
-ATRM screening table, not experimentally validated truth, and is not used as accepted
-validation.
+`VALIDATION-SET-ATH-v1-ATRM-keyword-candidates.tsv` contains **280 ATRM keyword
+candidates** (274 with projected Darmor homologs on both sides) from abstract keyword
+screening; they are **not** experimentally accepted validation. Their T7 recall is
+reported separately in §4.2 so both layers are visible without equating them.
 
 ## 2. What was compared
 
@@ -153,6 +154,44 @@ mapped motif, and two lack a policy-selected motif mapping. No accepted pair was
 because a selected motif was unattainable. This table is descriptive; no α was tuned
 to any individual validation pair.
 
+### 4.2 Extended ATRM keyword-candidate evaluation (280 pairs; not experimentally accepted)
+
+The v1 ATRM list has **280** keyword-candidate pairs; **274** have Darmor orthologs on
+both the TF and target side (6 have no projected homolog on at least one side) and use
+the dedicated `atrm_candidates_vs_darmor.tsv` BLASTP table (the accepted/literature
+rows use `ath_vs_darmor.tsv`). These are keyword-screened literature candidates, not
+accepted experimental validation; the table is reported for coverage/sensitivity
+transparency.
+
+| Metric on 280 ATRM keyword candidates | best@0.8 α=0.05 | best@0.8 α=0.01 | test α=0.05 | test α=0.01 |
+|---|---:|---:|---:|---:|
+| Found / evaluable (both sides ortholog) | **39/274 (14.2%)** | **19/274 (6.9%)** | **42/274 (15.3%)** | **20/274 (7.3%)** |
+| Fixed best@0.8 policy, α=0.05 t but k=1 (sensitivity) | **84/274 (30.7%)** | — | 89/274 (32.5%, test policy k=1) | — |
+
+Failure-reason distribution over all 280 rows (best@0.8):
+
+| Reason | α=0.05 | α=0.01 |
+|---|---:|---:|
+| pass | 39 | 19 |
+| no raw site on target in 1 kb promoter | 72 | 72 |
+| k only (raw site(s) but below per-motif k) | 45 | 28 |
+| no mapping/policy excluded | 114 | 114 |
+| all candidate motifs unreachable at p=1e-4 | 3 | 3 |
+| raw site but fails calibrated t | 1 | 38 |
+| no projected homolog on at least one side | 6 | 6 |
+
+Under test policy α=0.05/0.01 the corresponding pass counts are 42/20 (no raw site
+80/80; k only 47/29; no mapping 94/94; raw site fails calibrated t 8/48; unreachable 3;
+no homolog 6). These numbers reproduce the office recall audit (`39/274`, `19/274`,
+`42/274`, fixed-policy k=1 `84/274`, test k=1 `89/274`).
+
+The keyword-candidate layer shows the same qualitative pattern as accepted pairs:
+coverage/mapping loss (114/280 no selected policy mapping; 72/280 no raw site in the
+1 kb promoter), per-motif k gating (45/280), and a small but real gain from k=1
+sensitivity (84/274), which still requires a global false-discovery decision because
+it increases shuffled negative-control pairs as well. No α was selected by optimizing
+these candidate rows.
+
 ## 5. Randomized negative control (dinucleotide-preserving shuffled promoters)
 
 Method: the existing `scripts/phase5/null_shuffle.py` (extended to gzip input, all
@@ -258,10 +297,10 @@ should be recorded in a future re-run before quoting memory budgets.
   flags, and evidence-level-D labeling should remain; do not weaken them.
 - If a threshold-gated background must be exported today, report α=0.01 as the more
   conservative option (0 TFs >25% raw pairs; all motifs E_gene≤0.01; shuffled pairs
-  98,344) but clearly disclose the residual background; α=0.05 retains more accepted-
-  neighborhood signal only in the small keyword-candidate screen and has two raw
-  >25% TFs (both flagged nonspecific) and 713,944 shuffled pairs. Neither is validated
-  for high-confidence regulatory claims.
+  98,344) but clearly disclose the residual background; α=0.05 retains more signal in
+  the 280-pair ATRM keyword-candidate layer (39/274 vs 19/274) and has two raw >25% TFs
+  (both flagged nonspecific) and 713,944 shuffled pairs. Neither is validated for
+  high-confidence regulatory claims.
 - Before changing defaults, (i) expand experimentally validated pairs with fragment
   coordinates and independent ortholog evidence, (ii) add a global multiple-testing or
   target-level FDR criterion on top of per-motif E_gene, (iii) evaluate calibrated and
