@@ -1,9 +1,12 @@
 //! Module candidate enrichment, restricted to network genes with scanned promoters.
 //!
-//! Two prior modes are supported:
+//! Three prior modes are supported:
 //! - the final relations database (`tf_target_relations` / `tf_target_relations_extended`),
 //!   read only when that table exists (or required with `--require-relations`);
 //!   enrichment is computed against the selected layer, never against raw `pairs`;
+//! - a marked PlantRegMap external prior (`plantregmap_pairs` with schema
+//!   `regutrace-plantregmap-prior-v1`), returned as `prior_layer: plantregmap`
+//!   with enrichment against the network universe only (no confidence/site fields);
 //! - the legacy raw background `pairs` table, only when the relations tables are
 //!   absent and `--require-relations` was not passed (explicit legacy/audit use).
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,6 +180,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         bail!("module must be a nonempty subset of the network universe");
     }
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let is_plantregmap = meta_value(&conn, "schema_version")?.as_deref()
+        == Some(super::plantregmap::SCHEMA);
+    if is_plantregmap {
+        if has_table(&conn, "tf_target_relations") {
+            bail!("database contains both a PlantRegMap prior and ReguTrace final relations tables; refusing an ambiguous prior");
+        }
+        return run_plantregmap(&conn, &requested, &universe, out, include_extended);
+    }
     let has_relations = has_table(&conn, "tf_target_relations");
     if has_relations {
         if include_extended && !has_table(&conn, "tf_target_relations_extended") {
@@ -198,6 +209,228 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         run_legacy(&conn, &opts, &requested, &universe, out)
     }
+}
+
+
+fn normalize_plantregmap_evidence(raw: &str) -> String {
+    let mut tokens: BTreeSet<String> = BTreeSet::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if !token.is_empty() {
+            tokens.insert(token.to_string());
+        }
+    }
+    tokens.into_iter().collect::<Vec<_>>().join(",")
+}
+
+/// PlantRegMap external prior: a separate prior_layer, never the ReguTrace
+/// final-relations default. It has TF-target pairs and evidence categories
+/// only (no sites / motif threshold / confidence / stat_weight). Enrichment
+/// uses the current network gene universe because PlantRegMap provides no
+/// scanned-promoter table to intersect against.
+fn run_plantregmap(
+    conn: &Connection,
+    requested: &BTreeSet<String>,
+    universe: &BTreeSet<String>,
+    out: &str,
+    include_extended: bool,
+) -> Result<()> {
+    if include_extended {
+        bail!("PlantRegMap prior has no extended layer: --include-extended is only available for ReguTrace final relations databases");
+    }
+    let (n_total, n_module) = setup_universe(conn, requested, universe, false)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.tf_id,
+                COUNT(DISTINCT p.target_id),
+                COUNT(DISTINCT m.id),
+                GROUP_CONCAT(DISTINCT p.evidence),
+                GROUP_CONCAT(DISTINCT CASE WHEN m.id IS NOT NULL THEN p.evidence END)
+           FROM plantregmap_pairs p
+           JOIN network_ids u ON u.id = p.target_id
+           LEFT JOIN module_ids m ON m.id = p.target_id
+          GROUP BY p.tf_id
+          ORDER BY p.tf_id",
+    )?;
+    let mut rows: Vec<Row> = Vec::new();
+    for record in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })? {
+        let (id, k_total, k_module, _ev_all, ev_module) = record?;
+        if k_total == 0 {
+            continue;
+        }
+        let expected = n_module as f64 * k_total as f64 / n_total as f64;
+        let fold = k_module as f64 / expected;
+        let p = enrich::hypergeometric_sf(k_module, n_module, k_total, n_total);
+        let evidence = normalize_plantregmap_evidence(ev_module.as_deref().unwrap_or(""));
+        rows.push(Row {
+            tf_in_network: universe.contains(&id),
+            tf_id: id,
+            tf_symbol: String::new(),
+            family: String::new(),
+            module_targets: k_module,
+            background_targets: k_total,
+            n_sites: 0,
+            best_p: None,
+            evidence_levels: evidence,
+            expected_targets: Some(expected),
+            fold_enrichment: Some(fold),
+            enrichment_p: Some(p),
+            fdr: None,
+            mapping_statuses: Vec::new(),
+            motif_group: String::new(),
+            shared_group_tfs: 1,
+            motif_id: None,
+            motif_name: None,
+            best_score: None,
+            motif_threshold_t: None,
+            mapping_status: None,
+            mapping_tier: None,
+            site_tier: None,
+            confidence_label: None,
+            stat_weight: None,
+            n_supporting_motifs: None,
+            target_fraction: None,
+            truncated: None,
+            n_targets_before_cap: None,
+            broad: None,
+            cluster_id: None,
+            is_representative: None,
+            excluded_reason: None,
+        });
+    }
+    let tested_tfs = rows.len();
+    let q = enrich::bh_qvalues(
+        &rows.iter().map(|r| r.enrichment_p.unwrap_or(1.0)).collect::<Vec<_>>(),
+    );
+    for (row, q) in rows.iter_mut().zip(q) {
+        row.fdr = Some(q);
+    }
+    rows.sort_by(|a, b| {
+        a.fdr
+            .partial_cmp(&b.fdr)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.fold_enrichment
+                    .partial_cmp(&a.fold_enrichment)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then(a.tf_id.cmp(&b.tf_id))
+    });
+    rows.retain(|r| r.module_targets > 0);
+
+    let covered: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT p.target_id) FROM plantregmap_pairs p JOIN module_ids m ON m.id = p.target_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let tf_count = meta_value(conn, "n_tfs")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let pair_count = meta_value(conn, "n_pairs")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let layer = Layer {
+        key: "plantregmap".to_string(),
+        tf_count,
+        pair_count,
+        promoter_upstream: None,
+        promoter_downstream: None,
+        alpha: None,
+        max_target_fraction: None,
+        target_cap: None,
+        min_sites: None,
+        mapping_policy: "PlantRegMap external prediction (evidence tags only; no ReguTrace mapping policy)".to_string(),
+        rules_version: "plantregmap-regulation-merged-v1".to_string(),
+        method_version: "PlantRegMap regulation_merged (external source)".to_string(),
+        confidence_policy: "not applicable: PlantRegMap evidence tags are not calibrated confidence".to_string(),
+        target_fraction_denominator: None,
+    };
+    let provenance = collect_provenance(
+        conn,
+        &[
+            "schema_version",
+            "format",
+            "source",
+            "species",
+            "evidence_types",
+            "n_pairs",
+            "n_tfs",
+            "n_targets",
+            "n_rows_input",
+            "input_sha256",
+            "imported_at",
+            "tool_version",
+        ],
+    )?;
+    let mut warnings = base_warnings();
+    warnings.push("PlantRegMap external prior: PlantRegMap predicted TF-target relations, not ReguTrace final relations layer. No confidence_label/stat_weight/motif-level thresholds; enrichment is exploratory (one-sided Fisher, BH) against the current network gene universe. PlantRegMap evidence tags are source categories, not calibrated confidence.".to_string());
+    warnings.push("PlantRegMap provides no scanned-promoter table: the enrichment denominator is the current network gene universe (N), not a scanned-promoter subset.".to_string());
+    let edge_total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM plantregmap_pairs p JOIN module_ids m ON m.id = p.target_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let edge_limit = EDGE_LIMIT as i64;
+    let mut edges: Vec<serde_json::Value> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT p.tf_id, p.target_id, p.evidence FROM plantregmap_pairs p
+             JOIN module_ids m ON m.id = p.target_id
+             ORDER BY p.tf_id, p.target_id LIMIT ?1",
+        )?;
+        let iter = stmt.query_map([edge_limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for rec in iter {
+            let (tf, target, evidence) = rec?;
+            edges.push(serde_json::json!({
+                "tf_id": tf,
+                "target_id": target,
+                "evidence_level": evidence,
+                "mapping_status": "plantregmap",
+                "n_sites": 0,
+            }));
+        }
+    }
+    let edges_truncated = edge_total > edge_limit;
+    if edges_truncated {
+        warnings.push(format!(
+            "PlantRegMap module edges are capped at {EDGE_LIMIT} of {edge_total} (ORDER BY tf_id, target_id); the hub TF-target overlay may be incomplete."
+        ));
+    }
+    let result = serde_json::json!({
+        "rows": rows,
+        "gene_count": n_module,
+        "requested_gene_count": requested.len(),
+        "universe_size": n_total,
+        "requested_universe_size": universe.len(),
+        "tested_tfs": tested_tfs,
+        "enrichment_available": true,
+        "prior_layer": "plantregmap",
+        "include_extended": false,
+        "layer": layer,
+        "excluded": serde_json::Value::Null,
+        "catalogue_available": false,
+        "catalogue_tf_count": 0,
+        "edges": edges,
+        "edges_truncated": edges_truncated,
+        "module_coverage": {
+            "module_genes": n_module,
+            "covered_genes": covered,
+            "fraction": covered as f64 / n_module as f64,
+            "scanned_module_genes": n_module,
+        },
+        "provenance": provenance,
+        "warnings": warnings,
+    });
+    write_json(out, &result)
 }
 
 fn base_warnings() -> Vec<String> {

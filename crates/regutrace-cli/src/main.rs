@@ -33,6 +33,7 @@ mod enrich;
 mod motif_transfer;
 mod pipeline;
 mod plant_tfs;
+mod plantregmap;
 mod registry;
 mod relations;
 mod scan_phase3;
@@ -170,6 +171,7 @@ USAGE:\n\
   regutrace classify-tfs --domtblout <hits> --rules <rules.json> --out <proteins.tsv>\n\
   regutrace identify-tfs --proteins <representative.faa> --hmm <tf.hmm> \\\n\
     [--family-map <model_family.tsv>] [--evalue <e>] [--min-coverage <0..1>] --out <tf_genes.tsv>\n\
+  regutrace import-plantregmap --input <regulation_merged*.txt[.gz]> --out <plantregmap.db>\n\
   regutrace validate-db --db <tf_target.db>\n\
   regutrace validate [--genome <fa> --gff <gff3>] [--motifs <jaspar>] \\\n\
     [--tf-map <tsv>] [--annotation <tsv>] [--user-list <tsv>] \\\n\
@@ -1929,6 +1931,11 @@ fn cmd_validate_db(args: &[String]) -> Result<()> {
         println!("valid TF-target relations database ({summary})");
         return Ok(());
     }
+    if meta_value(&conn, "schema_version")?.as_deref() == Some(plantregmap::SCHEMA) {
+        let summary = plantregmap::validate_db(&conn)?;
+        println!("valid PlantRegMap TF-target prior ({summary})");
+        return Ok(());
+    }
     let pairs_required = [
         "tf_id",
         "tf_symbol",
@@ -3415,6 +3422,7 @@ fn main() {
         Some("convert") => cmd_convert(&args[1..]),
         Some("prior") => cmd_prior(&args[1..]),
         Some("module-prior") => module_prior::run(&args[1..]),
+        Some("import-plantregmap") => plantregmap::import(&args[1..]),
         Some("enrich") => enrich::run(&args[1..]),
         Some("identify-plant-tfs") => plant_tfs::run(&args[1..]),
         Some("map-tf-motifs") => motif_transfer::run(&args[1..]),

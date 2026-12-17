@@ -762,3 +762,21 @@ column types, TF membership (`tf_catalogue.in_full`), contiguous ranks and
 ### Module candidate TF analysis
 
 `regutrace module-prior --db tf_target_relations.db --targets module-genes.txt --universe network-genes.txt --out candidates.json --require-relations` runs read-only candidate enrichment over the **final default table** (`tf_target_relations`); `--include-extended` reads only `tf_target_relations_extended` and adds an explicit warning. `--require-relations` rejects a raw `pairs` DB with an actionable error; without it, legacy raw backgrounds are still readable for audit only and are labelled `prior_layer=legacy`. The eligible universe is network genes intersected with the DB scanned promoters (the final DB carries the 101,040-row `promoter` table); unmatched IDs are reported, never silently used as negative evidence. One-sided Fisher tests use unique TF-target pairs and BH correction includes every TF with targets in this universe, including TFs with zero module overlap, before display filtering. Sorting is by FDR then fold enrichment. Sidecar JSON includes `prior_layer`, `include_extended`, `layer` (window, alpha, cap, max fraction, mapping policy, rules/method version, confidence policy, denominator), `layer_counts`, `excluded` (catalogue reason counts plus `in_default`/`in_extended`), `catalogue_available`, `catalogue_tf_count`, `edges` (module-restricted relation rows sorted by `stat_weight` descending, capped at 50,000 with `edges_truncated`), provenance and warnings. Rows carry the relation fields (`confidence_label`, `stat_weight`, `n_sites`, `n_supporting_motifs`, `motif_id`, `motif_name`, `best_score`, `motif_threshold_t`, `mapping_status`, `mapping_tier`, `site_tier`, `target_fraction`, `truncated`, `n_targets_before_cap`, `broad`, `cluster_id`, `is_representative`; `excluded_reason` is omitted for included rows). `layer.min_sites` is emitted only for the default layer (the `>=2` admission rule); the extended layer deliberately keeps k=1 motif rows with `n_sites=1`, so it omits `min_sites` instead of advertising a rule it does not enforce. The default layer never falls back to raw `pairs`. Legacy priors without a promoter table return counts with enrichment/FDR disabled. Shared motifs, promoter composition and length are not controlled; results are exploratory, not causal or experimentally validated regulation. The dashboard adds current network retention and signed TF-to-module kME from a valid module-trait result, with missing values left uncomputed.
+
+### PlantRegMap regulation file as an external prior
+
+`regutrace import-plantregmap --input regulation_merged_Bna.txt --out plantregmap_Bna.db`
+imports a PlantRegMap **regulation_merged** download, a headerless TSV with five columns
+(`tf_id`, literal `regulates`, `target_id`, `species`, `evidence`; evidence tags such as
+`motif`, `motif_CE`, `FunTFBS`). The command validates every row, requires one species,
+merges duplicate pairs' evidence tags, records source/species/counts/input SHA-256 in `meta`
+and writes the `plantregmap_pairs` + `meta` schema. `validate-db` recognizes and re-checks it.
+
+`module-prior` on this database returns `prior_layer: "plantregmap"` and computes one-sided
+Fisher enrichment + BH FDR for each TF against the current network gene universe
+(PlantRegMap provides no scanned-promoter table, so the `--universe` file is the denominator).
+This is an **external predicted prior**, not the ReguTrace final relations layer: it has no
+`confidence_label`, `stat_weight`, motif threshold, site count or target_fraction, and no
+RegulatoryGraph edges are returned. `--include-extended` is rejected; `--require-relations`
+accepts this database (it is not a legacy raw `pairs` DB). The dashboard Data Import accepts
+the `.txt` (or `.txt.gz`) file directly for the optional `tf_target` prior.

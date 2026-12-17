@@ -1343,3 +1343,124 @@ fn module_prior_uses_network_universe_and_corrects_broad_tf_bias() {
     assert!(!run().status.success(),"module outside network accepted");
     let _=std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn import_plantregmap_prior_and_query() {
+    let dir = std::env::temp_dir().join(format!("regutrace_plantregmap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("regulation_merged_Test.txt");
+    std::fs::write(
+        &input,
+        "TF1\tregulates\tG1\tBrassica napus\tmotif, motif_CE\n\
+TF1\tregulates\tG2\tBrassica napus\tmotif\n\
+TF1\tregulates\tG3\tBrassica napus\tmotif_CE\n\
+TF1\tregulates\tG4\tBrassica napus\tFunTFBS, motif\n\
+TF2\tregulates\tG1\tBrassica napus\tmotif\n\
+TF2\tregulates\tG2\tBrassica napus\tmotif\n\
+TF2\tregulates\tG3\tBrassica napus\tmotif\n\
+TF2\tregulates\tG5\tBrassica napus\tmotif\n\
+TF3\tregulates\tG5\tBrassica napus\tmotif\n\
+TF3\tregulates\tG6\tBrassica napus\tmotif\n\
+TF4\tregulates\tG4\tBrassica napus\tmotif_CE\n",
+    )
+    .unwrap();
+    let db = dir.join("plantregmap.db");
+    let bin = env!("CARGO_BIN_EXE_regutrace");
+    let imported = Command::new(bin)
+        .args(["import-plantregmap", "--input", input.to_str().unwrap(), "--out", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    assert!(stdout.contains("11 TF-target pairs") && stdout.contains("4 TFs") && stdout.contains("6 targets"), "{stdout}");
+
+    let validated = Command::new(bin)
+        .args(["validate-db", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(validated.status.success(), "{}", String::from_utf8_lossy(&validated.stderr));
+    assert!(String::from_utf8_lossy(&validated.stdout).contains("valid PlantRegMap TF-target prior"));
+
+    let targets = dir.join("targets.txt");
+    let universe = dir.join("universe.txt");
+    let out = dir.join("out.json");
+    std::fs::write(&targets, "G1\nG2\nG3\nG4\n").unwrap();
+    std::fs::write(&universe, (1..=10).map(|i| format!("G{i}\n")).collect::<String>()).unwrap();
+    let run = || {
+        Command::new(bin)
+            .args([
+                "module-prior",
+                "--db",
+                db.to_str().unwrap(),
+                "--targets",
+                targets.to_str().unwrap(),
+                "--universe",
+                universe.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--require-relations",
+            ])
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(json["prior_layer"], "plantregmap");
+    assert_eq!(json["enrichment_available"], true);
+    assert_eq!(json["gene_count"], 4);
+    assert_eq!(json["universe_size"], 10);
+    assert_eq!(json["tested_tfs"], 4);
+    let rows = json["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3); // TF3 has zero module targets
+    let tf1 = rows.iter().find(|r| r["tf_id"] == "TF1").unwrap();
+    for token in ["FunTFBS", "motif", "motif_CE"] {
+        assert!(tf1["evidence_levels"].as_str().unwrap().split(',').any(|t| t == token));
+    }
+    assert_eq!(tf1["module_targets"], 4);
+    assert_eq!(tf1["background_targets"], 4);
+    assert!((tf1["fold_enrichment"].as_f64().unwrap() - 2.5).abs() < 1e-10);
+    assert!(tf1["fdr"].as_f64().unwrap() <= 1.0);
+    assert!(tf1["confidence_label"].is_null());
+    assert!(tf1["stat_weight"].is_null());
+    let cov = &json["module_coverage"];
+    assert_eq!(cov["module_genes"], 4);
+    assert_eq!(cov["covered_genes"], 4);
+    assert!((cov["fraction"].as_f64().unwrap() - 1.0).abs() < 1e-10);
+    assert!(json["edges"].as_array().unwrap().len() > 0);
+    assert!(json["edges"].as_array().unwrap().iter().all(|e| e["target_id"].is_string() && e["evidence_level"].is_string() && e["confidence_label"].is_null()));
+    assert_eq!(json["provenance"]["source"], "PlantRegMap");
+    assert_eq!(json["provenance"]["species"], "Brassica napus");
+    assert!(json["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("PlantRegMap external prior")));
+
+    let extended = Command::new(bin)
+        .args([
+            "module-prior",
+            "--db",
+            db.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--universe",
+            universe.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--require-relations",
+            "--include-extended",
+        ])
+        .output()
+        .unwrap();
+    assert!(!extended.status.success());
+    assert!(String::from_utf8_lossy(&extended.stderr).contains("PlantRegMap prior has no extended layer"));
+
+    // Malformed PlantRegMap input is rejected with a line-specific error.
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, "TF1\tregulates\tG1\tBrassica napus\n").unwrap();
+    let rejected = Command::new(bin)
+        .args(["import-plantregmap", "--input", bad.to_str().unwrap(), "--out", dir.join("bad.db").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("expected 5 tab-separated columns"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

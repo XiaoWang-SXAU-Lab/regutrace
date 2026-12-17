@@ -2,6 +2,7 @@
 
 ## Unreleased (2026-12-17)
 
+- **PlantRegMap external prior:** `regutrace import-plantregmap --input regulation_merged_*.txt --out plantregmap.db` imports the headerless 5-column PlantRegMap regulation file (tf_id, regulates, target_id, species, evidence; `.txt.gz` supported), writes the `plantregmap_pairs` + `meta` schema, and `validate-db` accepts it. `module-prior` on this DB returns `prior_layer=plantregmap` with exploratory one-sided Fisher/BH enrichment against the network gene universe (--universe), module coverage, and an explicit external-prior warning; it exposes no confidence_label/stat_weight/site thresholds/edges. `--include-extended` is rejected; `--require-relations` accepts the marked PlantRegMap prior and still rejects legacy raw pairs. Dashboard Data Import accepts the PlantRegMap `.txt`/`.txt.gz` file for the optional tf_target prior.
 - **Phase 1 default TF–target relations:** new `regutrace relations --db
   <background.db> --out-dir <dir> [--thresholds <tsv>] [--full]` finalizes a
   schema-v3 background DB (opened read-only) into
